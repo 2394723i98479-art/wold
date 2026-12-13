@@ -14,6 +14,7 @@
 #   4. Per-user byte metering (canary rollout; runs BEFORE 1). [added v3 2026-09-05]
 #   5. Poller curl timeouts (runs after 4, before 1). [added v4 2026-09-09]
 #   6. User lists without a restart (canary rollout; runs after 5, before 1). [added v5 2026-12-14]
+#   7. Tunnelled WireGuard flows: act on "port unreachable" (canary rollout; runs after 6, before 1). [added v6 2026-12-14]
 #
 # Why (3) exists: /v1/server/config is fetched exactly once, by the installer.
 # Nodes provisioned before the Cloudflare token was rotated still hold the
@@ -702,6 +703,163 @@ apply_hot_users() {
     return 0
 }
 apply_hot_users
+
+# ── 7. Tunnelled WireGuard to Cloudflare: act on "port unreachable" ───────────
+# [added v6 2026-12-14] Clients tunnel a WireGuard flow to the WARP endpoint
+# (UDP 2408) through this node. Measured on one node, with a throw-away test
+# device: of 60 fresh source ports, 16 never got an answer from the endpoint,
+# the same 16 on every retry, while the other 44 answered within milliseconds.
+# A traceroute with those exact ports ends on one machine at the far side that
+# has nothing listening on UDP 2408; it answers every packet with ICMP "port
+# unreachable". sing-box sends tunnelled UDP from an unconnected socket, which
+# never sees that answer, so such a flow stayed dead until something made the
+# client dial again (in the past: the next restart of this service).
+#
+# The rule below makes sing-box use a connected socket for UDP 2408. The
+# kernel then reports "port unreachable" on the next read, sing-box closes the
+# flow at once, and the client's next packet opens a new flow, which gets a new
+# source port. It is a stock sing-box option (route-options / udp_connect);
+# nothing else about the flow changes.
+#
+# Same rollout controls as Job 6: a list, a date gate, a hold file. The config
+# is only replaced after `sing-box check` accepts the candidate, the change
+# costs one restart, and the same health gate (service, port, TLS handshake)
+# decides between keeping it and taking it out again. A node where the gate
+# failed is not tried again (CARRIER_FAILED); remove that file to retry.
+CARRIER_IPS="162.128.85.149"
+CARRIER_ALL_FROM=""                                  # UTC date YYYYMMDD; empty = never
+CARRIER_HOLD="/etc/sing-box/carrier-connect.off"     # touch to keep this node off (and revert it); rm to re-enable
+CARRIER_FAILED="/var/lib/sing-monitor/carrier-connect.failed"
+CARRIER_RULE='{"network":"udp","port":2408,"action":"route-options","udp_connect":true}'
+CARRIER_ADD='.route.rules = ([$r] + (.route.rules // []))'
+CARRIER_DEL='.route.rules = [(.route.rules // [])[] | select(. != $r)] | if .route.rules == [] then del(.route.rules) else . end | if .route == {} then del(.route) else . end'
+
+carrier_has_rule() {
+    jq -e --argjson r "$CARRIER_RULE" 'any(.route.rules[]?; . == $r)' "$CONFIG" >/dev/null 2>&1
+}
+
+# Hold the monitor's lock (a pid file) while the config is rewritten, so its
+# 10 s cycle cannot write an older copy over ours.
+carrier_lock() {
+    CR_LOCK=$(sed -n 's/^LOCK_FILE="\(.*\)"$/\1/p' "$MONITOR" 2>/dev/null | head -n1)
+    [ -n "$CR_LOCK" ] || return 0
+    n=0
+    while [ "$n" -lt 30 ]; do
+        CR_PID=$(cat "$CR_LOCK" 2>/dev/null)
+        if [ -z "$CR_PID" ] || ! kill -0 "$CR_PID" 2>/dev/null; then
+            echo $$ > "$CR_LOCK"
+            return 0
+        fi
+        n=$((n+1)); sleep 1
+    done
+    return 1
+}
+
+carrier_unlock() {
+    [ -n "$CR_LOCK" ] && [ "$(cat "$CR_LOCK" 2>/dev/null)" = "$$" ] && rm -f "$CR_LOCK"
+    return 0
+}
+
+# Rewrite the config with jq filter $1 under the monitor's lock; only a
+# candidate that `sing-box check` accepts replaces it.
+carrier_write() {
+    carrier_lock || { log "carrier: monitor busy for 30 s, skip this run"; return 1; }
+    CR_NEW=$(jq --argjson r "$CARRIER_RULE" "$1" "$CONFIG" 2>/dev/null)
+    if [ -z "$CR_NEW" ]; then
+        carrier_unlock; log "carrier: jq produced nothing, config left alone"; return 1
+    fi
+    if ! printf '%s\n' "$CR_NEW" > "$CONFIG.carrier-new" || [ ! -s "$CONFIG.carrier-new" ]; then
+        rm -f "$CONFIG.carrier-new"; carrier_unlock; return 1
+    fi
+    chmod --reference="$CONFIG" "$CONFIG.carrier-new" 2>/dev/null
+    chown --reference="$CONFIG" "$CONFIG.carrier-new" 2>/dev/null
+    if ! "$SB_BIN" check -c "$CONFIG.carrier-new" >/dev/null 2>&1; then
+        rm -f "$CONFIG.carrier-new"; carrier_unlock
+        log "carrier: candidate config failed check, config left alone"; return 1
+    fi
+    if ! mv -f "$CONFIG.carrier-new" "$CONFIG"; then
+        rm -f "$CONFIG.carrier-new"; carrier_unlock; return 1
+    fi
+    carrier_unlock
+    return 0
+}
+
+# $1 = filter to apply, $2 = filter that undoes it, $3 = what happened, in words.
+carrier_change() {
+    CR_TLS_BEFORE=0
+    hotusers_tls_probe 2 && CR_TLS_BEFORE=1
+    carrier_write "$1" || return 1
+    metering_harvest
+    systemctl restart sing-box
+    CR_FAIL=""
+    if ! hotusers_healthy; then
+        CR_FAIL="service not active or port not listening"
+    elif [ "$CR_TLS_BEFORE" -eq 1 ] && ! hotusers_tls_probe 10; then
+        CR_FAIL="TLS handshake returned a certificate before the change and does not now"
+    fi
+    if [ -z "$CR_FAIL" ]; then
+        log "carrier: $3, restarted, service healthy (tls probe before: $CR_TLS_BEFORE)"
+        return 0
+    fi
+    log "carrier: unhealthy after the change ($CR_FAIL), undoing it"
+    # Undo with the inverse filter on the current file, not with an old copy:
+    # the monitor may have written a newer user list in the meantime.
+    if carrier_write "$2"; then
+        systemctl restart sing-box
+        hotusers_healthy && log "carrier: change undone, service healthy" \
+            || log "carrier: change undone, service STILL unhealthy"
+    fi
+    return 2
+}
+
+apply_carrier_connect() {
+    for c in jq systemctl ss sed; do
+        command -v "$c" >/dev/null 2>&1 || { log "carrier: $c absent, skip"; return 0; }
+    done
+    [ -f "$CONFIG" ] || { log "carrier: no config, skip"; return 0; }
+    [ -x "$SB_BIN" ] || { log "carrier: no binary at $SB_BIN, skip"; return 0; }
+
+    CR_WANTED=0
+    CR_TODAY=$(date -u +%Y%m%d 2>/dev/null)
+    case "$CR_TODAY" in ''|*[!0-9]*) CR_TODAY=0 ;; esac
+    case "$CARRIER_ALL_FROM" in
+        ''|*[!0-9]*) CR_GATE=0 ;;
+        *) CR_GATE=1 ;;
+    esac
+    if [ "$CARRIER_IPS" = "*" ]; then
+        CR_WANTED=1
+    elif [ "$CR_GATE" -eq 1 ] && [ "$CR_TODAY" -ge "$CARRIER_ALL_FROM" ]; then
+        CR_WANTED=1
+    else
+        CR_MYIP=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null)
+        [ -n "$CR_MYIP" ] || { log "carrier: cannot learn public IP, skip"; return 0; }
+        for cip in $CARRIER_IPS; do [ "$CR_MYIP" = "$cip" ] && CR_WANTED=1; done
+    fi
+    [ -f "$CARRIER_HOLD" ] && CR_WANTED=0
+
+    if [ "$CR_WANTED" -eq 0 ]; then
+        carrier_has_rule || return 0
+        carrier_change "$CARRIER_DEL" "$CARRIER_ADD" "udp_connect rule for UDP 2408 removed (node not listed or on hold)"
+        return 0
+    fi
+
+    carrier_has_rule && return 0
+    jq -e '.inbounds[0].type == "anytls"' "$CONFIG" >/dev/null 2>&1 \
+        || { log "carrier: first inbound is not anytls, skip"; return 0; }
+    if [ -f "$CARRIER_FAILED" ]; then
+        log "carrier: the rule failed its health gate on this node before, not trying again (rm $CARRIER_FAILED to retry)"
+        return 0
+    fi
+    carrier_change "$CARRIER_ADD" "$CARRIER_DEL" "udp_connect rule for UDP 2408 added"
+    case $? in
+        0) hotusers_note carrier-installed ;;
+        2) mkdir -p "$(dirname "$CARRIER_FAILED")" 2>/dev/null
+           date -u +%Y%m%dT%H%M%SZ > "$CARRIER_FAILED"
+           hotusers_note carrier-restored ;;
+    esac
+    return 0
+}
+apply_carrier_connect
 
 # ── 1. sing-box package update (unchanged behaviour) ──────────────────────────
 sudo -E apt-get -qq update
