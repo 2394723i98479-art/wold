@@ -1,0 +1,701 @@
+diff --git a/cmd/sing-box/cmd_run.go b/cmd/sing-box/cmd_run.go
+index fecd99a..975ca5b 100644
+--- a/cmd/sing-box/cmd_run.go
++++ b/cmd/sing-box/cmd_run.go
+@@ -130,7 +130,11 @@ func mergeOptionsList(optionsList []*OptionsEntry) (option.Options, error) {
+ 	return mergedOptions, nil
+ }
+ 
+-func create(options option.Options) (*box.Box, context.CancelFunc, error) {
++// [hot-users r1] create also returns the instance context, which hotApplyUsers
++// needs to reach the services registered in it. Was:
++//
++//	func create(options option.Options) (*box.Box, context.CancelFunc, error) {
++func create(options option.Options) (*box.Box, context.Context, context.CancelFunc, error) {
+ 	if disableColor {
+ 		if options.Log == nil {
+ 			options.Log = &option.LogOptions{}
+@@ -145,7 +149,7 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
+ 	})
+ 	if err != nil {
+ 		cancel()
+-		return nil, nil, E.Cause(err, "create service")
++		return nil, nil, nil, E.Cause(err, "create service")
+ 	}
+ 
+ 	osSignals := make(chan os.Signal, 1)
+@@ -166,9 +170,9 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
+ 	finishStart()
+ 	if err != nil {
+ 		cancel()
+-		return nil, nil, E.Cause(err, "start service")
++		return nil, nil, nil, E.Cause(err, "start service")
+ 	}
+-	return instance, cancel, nil
++	return instance, ctx, cancel, nil
+ }
+ 
+ func run() error {
+@@ -187,11 +191,20 @@ func run() error {
+ 	osSignals := make(chan os.Signal, 1)
+ 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+ 	defer signal.Stop(osSignals)
++	// [hot-users r1] reloading is true while the instance is being recreated
++	// for a reload request, so that the outcome can be recorded once the new
++	// instance runs.
++	reloading := false
+ 	for {
+-		instance, cancel, createErr := create(options)
++		// [hot-users r1] was: instance, cancel, createErr := create(options)
++		instance, instanceCtx, cancel, createErr := create(options)
+ 		if createErr != nil {
+ 			return createErr
+ 		}
++		if reloading {
++			reloading = false
++			writeReloadStatus("full")
++		}
+ 		runtimeDebug.FreeOSMemory()
+ 		for {
+ 			osSignal := <-osSignals
+@@ -199,8 +212,26 @@ func run() error {
+ 				err = check()
+ 				if err != nil {
+ 					log.Error(E.Cause(err, "reload service"))
++					writeReloadStatus("error") // [hot-users r1]
+ 					continue
+ 				}
++				// [hot-users r1] A reload whose only changes are user lists
++				// (and padding schemes) of anytls inbounds is applied to the
++				// running instance: nothing is closed. Anything else, and any
++				// failure here, takes the full reload below as before.
++				nextOptions, readErr := readConfigAndMerge()
++				if readErr == nil {
++					applied, applyErr := hotApplyUsers(instanceCtx, instance, options, nextOptions)
++					if applied {
++						options = nextOptions
++						log.Info("reload applied without restart")
++						writeReloadStatus("hot")
++						continue
++					}
++					if applyErr != nil {
++						log.Warn(E.Cause(applyErr, "apply user lists without restart, doing a full reload"))
++					}
++				}
+ 			}
+ 			cancel()
+ 			closeCtx, closed := context.WithCancel(context.Background())
+@@ -213,6 +244,7 @@ func run() error {
+ 				}
+ 				return nil
+ 			}
++			reloading = true // [hot-users r1]
+ 			break
+ 		}
+ 		options, err = readConfigAndMerge()
+diff --git a/cmd/sing-box/hot_users.go b/cmd/sing-box/hot_users.go
+new file mode 100644
+index 0000000..2dcbbc0
+--- /dev/null
++++ b/cmd/sing-box/hot_users.go
+@@ -0,0 +1,162 @@
++//go:build with_hot_users
++
++package main
++
++// [hot-users r1] Apply a changed user list to the running instance on SIGHUP
++// instead of closing and recreating it.
++//
++// Upstream reloads by closing the whole instance, which drops every client
++// connection. A fleet whose user list changes many times an hour (accounts
++// starting and expiring) pays for that with a connection cut for every user
++// at every change. Here a reload is applied in place when, and only when, the
++// new configuration differs from the running one in nothing but
++//   - `users` and `padding_scheme` of anytls inbounds, and
++//   - `experimental.v2ray_api.stats.users` (the list of metered users).
++// Established sessions of users that are still listed are not touched. A user
++// removed from the list loses its sessions (see protocol/anytls/inbound.go).
++// Any other difference falls back to upstream's full reload.
++//
++// The outcome of every reload request is also written to the file
++// reload.status in the working directory, as one line
++//
++//	<unix time in nanoseconds> <process id> <outcome>
++//
++// where outcome is "hot" (applied in place), "full" (full reload done, the
++// new instance is running) or "error" (the new configuration was refused and
++// nothing changed). A supervisor that asks for a reload can wait for a line
++// newer than its request instead of guessing from the log.
++
++import (
++	"bytes"
++	"context"
++	stdjson "encoding/json"
++	"os"
++	"strconv"
++	"time"
++
++	"github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++)
++
++type hotUsersInbound interface {
++	UpdateUsers(users []option.AnyTLSUser, paddingLines []string) (int, error)
++}
++
++type hotUsersStats interface {
++	UpdateUsers(users []string)
++}
++
++type hotUsersUpdate struct {
++	tag     string
++	inbound hotUsersInbound
++	options *option.AnyTLSInboundOptions
++}
++
++// hotApplyUsers reports true when next was applied to the running instance.
++// It reports false with a nil error when next differs from current in more
++// than the hot fields, and false with an error when applying failed part way;
++// in both cases the caller must do a full reload.
++func hotApplyUsers(ctx context.Context, instance *box.Box, current option.Options, next option.Options) (bool, error) {
++	currentRest, err := optionsWithoutHotFields(current)
++	if err != nil {
++		return false, E.Cause(err, "encode running configuration")
++	}
++	nextRest, err := optionsWithoutHotFields(next)
++	if err != nil {
++		return false, E.Cause(err, "encode new configuration")
++	}
++	if !bytes.Equal(currentRest, nextRest) {
++		return false, nil
++	}
++	// Resolve every target before changing anything.
++	var updates []hotUsersUpdate
++	for _, inboundOptions := range next.Inbounds {
++		if inboundOptions.Type != C.TypeAnyTLS {
++			continue
++		}
++		anytlsOptions, isAnyTLS := inboundOptions.Options.(*option.AnyTLSInboundOptions)
++		if !isAnyTLS || anytlsOptions == nil {
++			return false, E.New("unexpected options of anytls inbound ", inboundOptions.Tag)
++		}
++		running, loaded := instance.Inbound().Get(inboundOptions.Tag)
++		if !loaded {
++			return false, E.New("anytls inbound is not running: ", inboundOptions.Tag)
++		}
++		target, isHot := running.(hotUsersInbound)
++		if !isHot {
++			return false, E.New("anytls inbound cannot replace users at run time: ", inboundOptions.Tag)
++		}
++		updates = append(updates, hotUsersUpdate{tag: inboundOptions.Tag, inbound: target, options: anytlsOptions})
++	}
++	for _, update := range updates {
++		_, err = update.inbound.UpdateUsers(update.options.Users, update.options.PaddingScheme)
++		if err != nil {
++			return false, E.Cause(err, "replace users of inbound ", update.tag)
++		}
++	}
++	if next.Experimental != nil && next.Experimental.V2RayAPI != nil && next.Experimental.V2RayAPI.Stats != nil {
++		v2rayServer := service.FromContext[adapter.V2RayServer](ctx)
++		if v2rayServer != nil {
++			stats, isHot := v2rayServer.StatsService().(hotUsersStats)
++			if isHot {
++				stats.UpdateUsers(next.Experimental.V2RayAPI.Stats.Users)
++			}
++		}
++	}
++	return true, nil
++}
++
++const reloadStatusPath = "reload.status"
++
++// writeReloadStatus records the outcome of a reload request. It replaces the
++// file atomically. A failure to write it is not an error of the reload: the
++// supervisor simply does not get its confirmation.
++func writeReloadStatus(outcome string) {
++	line := strconv.FormatInt(time.Now().UnixNano(), 10) + " " + strconv.Itoa(os.Getpid()) + " " + outcome + "\n"
++	temporaryPath := reloadStatusPath + ".tmp"
++	err := os.WriteFile(temporaryPath, []byte(line), 0o644)
++	if err != nil {
++		return
++	}
++	err = os.Rename(temporaryPath, reloadStatusPath)
++	if err != nil {
++		os.Remove(temporaryPath)
++	}
++}
++
++// optionsWithoutHotFields encodes options with the hot fields removed, in a
++// canonical form (object keys sorted), so that two configurations can be
++// compared for "equal apart from the hot fields".
++func optionsWithoutHotFields(options option.Options) ([]byte, error) {
++	content, err := options.MarshalJSONContext(globalCtx)
++	if err != nil {
++		return nil, err
++	}
++	var tree map[string]any
++	err = stdjson.Unmarshal(content, &tree)
++	if err != nil {
++		return nil, err
++	}
++	if inbounds, isList := tree["inbounds"].([]any); isList {
++		for _, rawInbound := range inbounds {
++			inbound, isObject := rawInbound.(map[string]any)
++			if !isObject || inbound["type"] != C.TypeAnyTLS {
++				continue
++			}
++			delete(inbound, "users")
++			delete(inbound, "padding_scheme")
++		}
++	}
++	if experimental, isObject := tree["experimental"].(map[string]any); isObject {
++		if v2rayAPI, isObject := experimental["v2ray_api"].(map[string]any); isObject {
++			if stats, isObject := v2rayAPI["stats"].(map[string]any); isObject {
++				delete(stats, "users")
++			}
++		}
++	}
++	return stdjson.Marshal(tree)
++}
+diff --git a/cmd/sing-box/hot_users_stub.go b/cmd/sing-box/hot_users_stub.go
+new file mode 100644
+index 0000000..2481003
+--- /dev/null
++++ b/cmd/sing-box/hot_users_stub.go
+@@ -0,0 +1,20 @@
++//go:build !with_hot_users
++
++package main
++
++// [hot-users r1] Without the with_hot_users build tag every reload is
++// upstream's full reload.
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/option"
++)
++
++func hotApplyUsers(ctx context.Context, instance *box.Box, current option.Options, next option.Options) (bool, error) {
++	return false, nil
++}
++
++func writeReloadStatus(outcome string) {
++}
+diff --git a/experimental/v2rayapi/stats.go b/experimental/v2rayapi/stats.go
+index 6f38fdd..5f06306 100644
+--- a/experimental/v2rayapi/stats.go
++++ b/experimental/v2rayapi/stats.go
+@@ -31,9 +31,12 @@ type StatsService struct {
+ 	createdAt time.Time
+ 	inbounds  map[string]bool
+ 	outbounds map[string]bool
+-	users     map[string]bool
+-	access    sync.Mutex
+-	counters  map[string]*atomic.Int64
++	// [hot-users r1] was: users     map[string]bool
++	// Replaced as a whole by UpdateUsers, read without a lock on every
++	// routed connection.
++	users    atomic.Pointer[map[string]bool]
++	access   sync.Mutex
++	counters map[string]*atomic.Int64
+ }
+ 
+ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
+@@ -52,13 +55,38 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
+ 	for _, user := range options.Users {
+ 		users[user] = true
+ 	}
+-	return &StatsService{
++	// [hot-users r1] was a single composite literal with `users: users,`.
++	service := &StatsService{
+ 		createdAt: time.Now(),
+ 		inbounds:  inbounds,
+ 		outbounds: outbounds,
+-		users:     users,
+ 		counters:  make(map[string]*atomic.Int64),
+ 	}
++	service.users.Store(&users)
++	return service
++}
++
++// [hot-users r1] UpdateUsers replaces the set of users whose traffic is
++// counted. Counters of users that are no longer listed stay until they are
++// queried with reset, so nothing already counted is lost.
++func (s *StatsService) UpdateUsers(users []string) {
++	if s == nil {
++		return
++	}
++	set := make(map[string]bool, len(users))
++	for _, user := range users {
++		set[user] = true
++	}
++	s.users.Store(&set)
++}
++
++// [hot-users r1] countsUser replaces the three inline `s.users[user]` reads.
++func (s *StatsService) countsUser(user string) bool {
++	if user == "" {
++		return false
++	}
++	users := s.users.Load()
++	return users != nil && (*users)[user]
+ }
+ 
+ func (s *StatsService) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+@@ -69,7 +97,7 @@ func (s *StatsService) RoutedConnection(ctx context.Context, conn net.Conn, meta
+ 	var writeCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countsUser(user) // [hot-users r1] was: user != "" && s.users[user]
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return conn
+ 	}
+@@ -98,7 +126,7 @@ func (s *StatsService) RoutedPacketConnection(ctx context.Context, conn N.Packet
+ 	var writeCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countsUser(user) // [hot-users r1] was: user != "" && s.users[user]
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return conn
+ 	}
+@@ -127,7 +155,7 @@ func (s *StatsService) RoutedFlow(ctx context.Context, metadata adapter.InboundC
+ 	var downlinkCounter []*atomic.Int64
+ 	countInbound := inbound != "" && s.inbounds[inbound]
+ 	countOutbound := outbound != "" && s.outbounds[outbound]
+-	countUser := user != "" && s.users[user]
++	countUser := s.countsUser(user) // [hot-users r1] was: user != "" && s.users[user]
+ 	if !countInbound && !countOutbound && !countUser {
+ 		return nil
+ 	}
+diff --git a/protocol/anytls/inbound.go b/protocol/anytls/inbound.go
+index 54c53d1..6eb03e4 100644
+--- a/protocol/anytls/inbound.go
++++ b/protocol/anytls/inbound.go
+@@ -2,8 +2,12 @@ package anytls
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"net"
++	"os"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -34,7 +38,199 @@ type Inbound struct {
+ 	router    adapter.ConnectionRouterEx
+ 	logger    logger.ContextLogger
+ 	listener  *listener.Listener
+-	service   *anytls.Service
++	// [hot-users r1] was: service   *anytls.Service
++	// The service is replaced as a whole when the user list or the padding
++	// scheme changes at run time (see UpdateUsers). A session keeps running on
++	// the service that admitted it, so established sessions are not touched.
++	service  atomic.Pointer[anytls.Service]
++	sessions sessionTable
++}
++
++// [hot-users r1] sessionEntry is one accepted anytls session (one TLS
++// connection of a client). user is filled in by the first stream the session
++// opens, which is the first point where the inbound learns who it belongs to.
++type sessionEntry struct {
++	conn net.Conn
++	// user is nil until the first stream; after that it points at the user's
++	// name, which is empty for a user listed without a name.
++	user atomic.Pointer[string]
++	// generation is the value of sessionTable.generation when the session was
++	// accepted; see sessionTable.
++	generation uint64
++}
++
++type sessionEntryKey struct{}
++
++// [hot-users r1] sessionTable tracks the live sessions and the names of the
++// users that are currently listed, so that a user removed from the list at run
++// time loses access the way a restart used to take it away: sessions already
++// attributed to that user are closed, and a session that opens its first
++// stream after the removal is closed at that stream.
++//
++// Users listed without a name cannot be told apart, so they are handled as a
++// group: generation is raised every time a password of a nameless user leaves
++// the list, and a session of a nameless user (or one that has not opened a
++// stream yet) is closed when it was accepted under an older generation. That
++// closes more than strictly needed, never less.
++//
++// closeAll runs when the inbound is closed. Upstream leaves accepted sessions
++// open in that case; after a reload in the same process they would keep
++// serving streams through the closed instance, and every such stream fails.
++type sessionTable struct {
++	access     sync.Mutex
++	entries    map[*sessionEntry]struct{}
++	closed     bool
++	nameless   map[[sha256.Size]byte]struct{}
++	names      atomic.Pointer[map[string]struct{}]
++	generation atomic.Uint64
++}
++
++// add registers an accepted session. It returns nil when the inbound has been
++// closed, in which case the caller must close the connection.
++func (t *sessionTable) add(conn net.Conn) *sessionEntry {
++	entry := &sessionEntry{conn: conn, generation: t.generation.Load()}
++	t.access.Lock()
++	if t.closed {
++		t.access.Unlock()
++		return nil
++	}
++	if t.entries == nil {
++		t.entries = make(map[*sessionEntry]struct{})
++	}
++	t.entries[entry] = struct{}{}
++	t.access.Unlock()
++	return entry
++}
++
++func (t *sessionTable) remove(entry *sessionEntry) {
++	t.access.Lock()
++	delete(t.entries, entry)
++	t.access.Unlock()
++}
++
++func (t *sessionTable) listed(name string) bool {
++	names := t.names.Load()
++	if names == nil {
++		return true
++	}
++	_, loaded := (*names)[name]
++	return loaded
++}
++
++// current reports whether a session of a nameless user may go on: no password
++// of a nameless user has left the list since the session was accepted.
++func (t *sessionTable) current(entry *sessionEntry) bool {
++	return entry.generation == t.generation.Load()
++}
++
++func (t *sessionTable) closeUnlisted(names map[string]struct{}) int {
++	generation := t.generation.Load()
++	var unlisted []*sessionEntry
++	t.access.Lock()
++	for entry := range t.entries {
++		name := entry.user.Load()
++		if name == nil || *name == "" {
++			if entry.generation != generation {
++				unlisted = append(unlisted, entry)
++			}
++			continue
++		}
++		if _, loaded := names[*name]; !loaded {
++			unlisted = append(unlisted, entry)
++		}
++	}
++	t.access.Unlock()
++	for _, entry := range unlisted {
++		entry.conn.Close()
++	}
++	return len(unlisted)
++}
++
++// replaceNameless stores the passwords of the nameless users (hashed) and
++// reports whether one that was listed before is gone now.
++func (t *sessionTable) replaceNameless(nameless map[[sha256.Size]byte]struct{}) bool {
++	t.access.Lock()
++	defer t.access.Unlock()
++	removed := false
++	for hash := range t.nameless {
++		if _, loaded := nameless[hash]; !loaded {
++			removed = true
++			break
++		}
++	}
++	t.nameless = nameless
++	return removed
++}
++
++func (t *sessionTable) closeAll() error {
++	t.access.Lock()
++	t.closed = true
++	entries := make([]*sessionEntry, 0, len(t.entries))
++	for entry := range t.entries {
++		entries = append(entries, entry)
++	}
++	t.access.Unlock()
++	for _, entry := range entries {
++		entry.conn.Close()
++	}
++	return nil
++}
++
++func userNames(users []option.AnyTLSUser) map[string]struct{} {
++	names := make(map[string]struct{}, len(users))
++	for _, user := range users {
++		if user.Name != "" {
++			names[user.Name] = struct{}{}
++		}
++	}
++	return names
++}
++
++func namelessPasswords(users []option.AnyTLSUser) map[[sha256.Size]byte]struct{} {
++	nameless := make(map[[sha256.Size]byte]struct{})
++	for _, user := range users {
++		if user.Name == "" {
++			nameless[sha256.Sum256([]byte(user.Password))] = struct{}{}
++		}
++	}
++	return nameless
++}
++
++// [hot-users r1] newService builds the anytls service for a user list and a
++// padding scheme. It is the body NewInbound used to run inline.
++func (h *Inbound) newService(users []option.AnyTLSUser, paddingLines []string) (*anytls.Service, error) {
++	paddingScheme := padding.DefaultPaddingScheme
++	if len(paddingLines) > 0 {
++		paddingScheme = []byte(strings.Join(paddingLines, "\n"))
++	}
++	return anytls.NewService(anytls.ServiceConfig{
++		Users: common.Map(users, func(it option.AnyTLSUser) anytls.User {
++			return anytls.User(it)
++		}),
++		PaddingScheme: paddingScheme,
++		Handler:       (*inboundHandler)(h),
++		Logger:        h.logger,
++	})
++}
++
++// [hot-users r1] UpdateUsers replaces the user list and the padding scheme of
++// the running inbound without closing the listener or any session of a user
++// that is still listed. It returns the number of sessions closed because their
++// user is no longer listed. On error nothing has changed.
++func (h *Inbound) UpdateUsers(users []option.AnyTLSUser, paddingLines []string) (int, error) {
++	service, err := h.newService(users, paddingLines)
++	if err != nil {
++		return 0, err
++	}
++	names := userNames(users)
++	h.service.Store(service)
++	h.sessions.names.Store(&names)
++	if h.sessions.replaceNameless(namelessPasswords(users)) {
++		h.sessions.generation.Add(1)
++	}
++	closed := h.sessions.closeUnlisted(names)
++	h.logger.Info("user list replaced without restart: ", len(users), " users, ", closed, " sessions of removed users closed")
++	return closed, nil
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
+@@ -52,23 +248,31 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		inbound.tlsConfig = tlsConfig
+ 	}
+ 
+-	paddingScheme := padding.DefaultPaddingScheme
+-	if len(options.PaddingScheme) > 0 {
+-		paddingScheme = []byte(strings.Join(options.PaddingScheme, "\n"))
+-	}
+-
+-	service, err := anytls.NewService(anytls.ServiceConfig{
+-		Users: common.Map(options.Users, func(it option.AnyTLSUser) anytls.User {
+-			return anytls.User(it)
+-		}),
+-		PaddingScheme: paddingScheme,
+-		Handler:       (*inboundHandler)(inbound),
+-		Logger:        logger,
+-	})
++	// [hot-users r1] was, inline:
++	//   paddingScheme := padding.DefaultPaddingScheme
++	//   if len(options.PaddingScheme) > 0 {
++	//       paddingScheme = []byte(strings.Join(options.PaddingScheme, "\n"))
++	//   }
++	//   service, err := anytls.NewService(anytls.ServiceConfig{
++	//       Users: common.Map(options.Users, func(it option.AnyTLSUser) anytls.User {
++	//           return anytls.User(it)
++	//       }),
++	//       PaddingScheme: paddingScheme,
++	//       Handler:       (*inboundHandler)(inbound),
++	//       Logger:        logger,
++	//   })
++	//   if err != nil {
++	//       return nil, err
++	//   }
++	//   inbound.service = service
++	service, err := inbound.newService(options.Users, options.PaddingScheme)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	inbound.service = service
++	inbound.service.Store(service)
++	names := userNames(options.Users)
++	inbound.sessions.names.Store(&names)
++	inbound.sessions.replaceNameless(namelessPasswords(options.Users))
+ 	inbound.listener = listener.New(listener.Options{
+ 		Context:           ctx,
+ 		Logger:            logger,
+@@ -90,6 +294,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		}
+ 		scope.Add(h.tlsConfig.Close)
+ 	}
++	// [hot-users r1] cleanups run last-in first-out: the listener stops
++	// accepting, then the sessions it accepted are closed.
++	scope.Add(h.sessions.closeAll)
+ 	err := h.listener.Start()
+ 	if err != nil {
+ 		return err
+@@ -108,7 +315,18 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ 		}
+ 		conn = tlsConn
+ 	}
+-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
++	// [hot-users r1] was:
++	//   err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
++	// NewConnection returns when the session ends, so the entry lives exactly
++	// as long as the session does.
++	entry := h.sessions.add(conn)
++	if entry == nil {
++		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
++		return
++	}
++	defer h.sessions.remove(entry)
++	ctx = context.WithValue(ctx, sessionEntryKey{}, entry)
++	err := h.service.Load().NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+@@ -126,7 +344,28 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
+ 	//nolint:staticcheck
+ 	metadata.Source = source
+ 	metadata.Destination = destination.Unwrap()
+-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
++	// [hot-users r1] was: if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
++	userName, _ := auth.UserFromContext[string](ctx)
++	// [hot-users r1] attribute the session to its user, and refuse a user
++	// that was removed from the list after the session was admitted.
++	if entry, _ := ctx.Value(sessionEntryKey{}).(*sessionEntry); entry != nil {
++		if entry.user.Load() == nil {
++			entry.user.Store(&userName)
++		}
++		if userName != "" && !h.sessions.listed(userName) {
++			h.logger.InfoContext(ctx, "[", userName, "] user is no longer listed, closing session")
++			entry.conn.Close()
++			N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
++			return
++		}
++		if userName == "" && !h.sessions.current(entry) {
++			h.logger.InfoContext(ctx, "a password of a user without a name is no longer listed, closing session")
++			entry.conn.Close()
++			N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
++			return
++		}
++	}
++	if userName != "" {
+ 		metadata.User = userName
+ 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+ 	} else {

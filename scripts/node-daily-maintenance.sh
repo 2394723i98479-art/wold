@@ -13,6 +13,7 @@
 #   3. Re-sync the ACME certificate credential from the API.
 #   4. Per-user byte metering (canary rollout; runs BEFORE 1). [added v3 2026-09-05]
 #   5. Poller curl timeouts (runs after 4, before 1). [added v4 2026-09-09]
+#   6. User lists without a restart (canary rollout; runs after 5, before 1). [added v5 2026-12-14]
 #
 # Why (3) exists: /v1/server/config is fetched exactly once, by the installer.
 # Nodes provisioned before the Cloudflare token was rotated still hold the
@@ -380,6 +381,254 @@ ensure_poller_timeouts() {
     return 0
 }
 ensure_poller_timeouts
+
+# ── 6. User lists without a restart (canary) ─────────────────────────────────
+# [added v5 2026-12-14] The monitor used to restart sing-box whenever the user
+# list changed, which closes every client connection on the node. The list
+# changes many times an hour (accounts start and expire), so every connected
+# client was cut that often. Measured on one node over an hour: 7 restarts, and
+# at each of them every client's tunnelled UDP flow lost its source port; the
+# flows needed 12-14 s to work again and connections in flight were lost.
+#
+# What it does on a node whose public IP is in HOTUSERS_IPS:
+#   * installs a sing-box built from the upstream tag plus the hot-users patch
+#     (build tags with_v2ray_api,with_hot_users; the patch and the checksums
+#     are attached to the release) at /usr/bin/sing-box behind the same
+#     dpkg-divert Job 4 uses, restarts once onto it, and keeps the binary it
+#     replaced for the way back;
+#   * installs this repo's edition of sing-monitor.sh, which asks that binary
+#     to apply a changed user list in place (SIGHUP) and only restarts when
+#     the running binary cannot do that or does not confirm.
+# Not in the list (or hold file present) but installed: put the previous
+# binary back. The monitor edition stays; without the tag in the running
+# binary it restarts exactly as the old one did.
+#
+# Fail-open at every step, same rules as Job 4. Additional gates before the
+# node is touched: the pinned sha256 (mandatory here), both build tags in
+# `sing-box version`, and `sing-box check` of the node's real configuration by
+# the candidate binary. After the restart a health gate (service active and
+# the inbound port listening) decides between keeping and rolling back.
+#
+# The hot-users binary carries with_v2ray_api as well, so on a metered node it
+# takes the place of Job 4's binary; Job 4 sees its tag and leaves it alone.
+#
+# Rollout: one node first, then a few, then the fleet -- by editing the list.
+# A single "*" means every node.
+HOTUSERS_IPS="162.128.85.149"                        # canary
+HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"     # GitHub Release tag of this repo
+HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
+HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
+HOTUSERS_BASE="https://github.com/2394723i98479-art/wold/releases/download/$HOTUSERS_RELEASE"
+HOTUSERS_STATE="/var/lib/sing-monitor/hot-users.release"
+HOTUSERS_HOLD="/etc/sing-box/hot-users.off"          # touch to keep this node off (and revert it); rm to re-enable
+HOTUSERS_PREV="/usr/bin/sing-box.before-hot-users"   # the diverted custom binary this job replaced, if there was one
+
+hotusers_has_tag() {
+    "$SB_BIN" version 2>/dev/null | grep -q with_hot_users
+}
+
+# The running process is the binary installed at $SB_BIN (not an older image
+# of a file that has since been replaced).
+hotusers_running_installed() {
+    HU_PID=$(systemctl show -p MainPID --value sing-box 2>/dev/null)
+    case "$HU_PID" in ''|0|*[!0-9]*) return 1 ;; esac
+    [ "$(readlink "/proc/$HU_PID/exe" 2>/dev/null)" = "$SB_BIN" ]
+}
+
+# Service active and the inbound port listening, within ~20 s.
+hotusers_healthy() {
+    HU_PORT=$(jq -r '.inbounds[0].listen_port // 443' "$CONFIG" 2>/dev/null)
+    case "$HU_PORT" in ''|*[!0-9]*) HU_PORT=443 ;; esac
+    n=0
+    while [ "$n" -lt 10 ]; do
+        if [ "$(systemctl is-active sing-box 2>/dev/null)" = active ] \
+           && ss -tln 2>/dev/null | grep -q ":$HU_PORT "; then
+            return 0
+        fi
+        n=$((n+1)); sleep 2
+    done
+    return 1
+}
+
+# Download the release binary for this arch into $1 and prove it is the pinned
+# one, carries both tags and accepts this node's configuration.
+hotusers_fetch_release() {
+    case "$(uname -m)" in
+        x86_64)  HU_ARCH=amd64; HU_WANT="$HOTUSERS_SHA256_AMD64" ;;
+        aarch64) HU_ARCH=arm64; HU_WANT="$HOTUSERS_SHA256_ARM64" ;;
+        *) log "hot-users: unsupported arch $(uname -m), skip"; return 1 ;;
+    esac
+    [ -n "$HU_WANT" ] || { log "hot-users: no pinned sha256 for $HU_ARCH, refusing"; return 1; }
+    curl -fsSL --max-time 300 -o "$1/sing-box-linux-$HU_ARCH" "$HOTUSERS_BASE/sing-box-linux-$HU_ARCH" 2>/dev/null \
+        || { log "hot-users: download failed"; return 1; }
+    HU_GOT=$(sha256sum "$1/sing-box-linux-$HU_ARCH" 2>/dev/null | awk '{print $1}')
+    [ "$HU_GOT" = "$HU_WANT" ] \
+        || { log "hot-users: sha256 $HU_GOT != pinned $HU_WANT, refusing"; return 1; }
+    chmod 0755 "$1/sing-box-linux-$HU_ARCH"
+    "$1/sing-box-linux-$HU_ARCH" version 2>/dev/null | grep -q with_hot_users \
+        || { log "hot-users: downloaded binary lacks with_hot_users, refusing"; return 1; }
+    "$1/sing-box-linux-$HU_ARCH" version 2>/dev/null | grep -q with_v2ray_api \
+        || { log "hot-users: downloaded binary lacks with_v2ray_api, refusing"; return 1; }
+    "$1/sing-box-linux-$HU_ARCH" check -c "$CONFIG" >/dev/null 2>&1 \
+        || { log "hot-users: downloaded binary rejects this node's config, refusing"; return 1; }
+    return 0
+}
+
+# Put back whatever was at $SB_BIN before this job: the custom binary it
+# replaced, or (lifting the diversion) the package's own.
+hotusers_restore_previous() {
+    if [ -s "$HOTUSERS_PREV" ]; then
+        mv -f "$HOTUSERS_PREV" "$SB_BIN" || return 1
+    else
+        # The package's binary rejects a config with a v2ray_api block (Job 4's
+        # FREEZE TRAP), so never fall back to it on a node that has one.
+        if metering_config_has_block; then
+            log "hot-users: config has a v2ray_api block and no previous custom binary is kept; leaving $SB_BIN as it is"
+            return 1
+        fi
+        rm -f "$SB_BIN"
+        dpkg-divert --remove --rename --divert "$SB_DISTRIB" "$SB_BIN" >/dev/null 2>&1 \
+            || { log "hot-users: dpkg-divert --remove failed"; return 1; }
+    fi
+    rm -f "$HOTUSERS_STATE"
+    return 0
+}
+
+hotusers_install_binary() {
+    if [ "$(cat "$HOTUSERS_STATE" 2>/dev/null)" = "$HOTUSERS_RELEASE" ] && hotusers_has_tag; then
+        # Installed. If the service still runs an older image, move it over.
+        if ! hotusers_running_installed; then
+            metering_harvest
+            systemctl restart sing-box && log "hot-users: restarted onto the installed $HOTUSERS_RELEASE"
+        fi
+        return 0
+    fi
+    jq -e '.inbounds[0].type == "anytls"' "$CONFIG" >/dev/null 2>&1 \
+        || { log "hot-users: first inbound is not anytls, skip"; return 1; }
+    HU_DIVERTED=0
+    dpkg-divert --list "$SB_BIN" 2>/dev/null | grep -q "$SB_DISTRIB" && HU_DIVERTED=1
+    if [ "$HU_DIVERTED" -eq 0 ]; then
+        dpkg -L sing-box 2>/dev/null | grep -qx "$SB_BIN" \
+            || { log "hot-users: package does not own $SB_BIN, skip"; return 1; }
+        systemctl cat sing-box 2>/dev/null | grep -q "^ExecStart=$SB_BIN" \
+            || { log "hot-users: unit ExecStart is not $SB_BIN, skip"; return 1; }
+    fi
+    [ -x "$SB_BIN" ] || { log "hot-users: no binary at $SB_BIN, skip"; return 1; }
+    TMPH=$(mktemp -d 2>/dev/null) || return 1
+    if ! hotusers_fetch_release "$TMPH"; then rm -rf "$TMPH"; return 1; fi
+    # The way back. Already diverted: a custom binary sits at $SB_BIN. If it is
+    # Job 4's, keep a copy; if it is an earlier release of this job, the copy
+    # kept back then (if any) stays the way back. Not diverted: the package's
+    # binary is about to be renamed to .distrib, and lifting the diversion
+    # brings it back.
+    HU_PREV_NEW=0
+    if [ "$HU_DIVERTED" -eq 1 ]; then
+        if ! hotusers_has_tag; then
+            rm -f "$HOTUSERS_PREV"
+            cp -p "$SB_BIN" "$HOTUSERS_PREV" || { log "hot-users: cannot keep the previous binary, skip"; rm -rf "$TMPH"; return 1; }
+            HU_PREV_NEW=1
+        fi
+    else
+        rm -f "$HOTUSERS_PREV"
+        dpkg-divert --add --rename --divert "$SB_DISTRIB" "$SB_BIN" >/dev/null 2>&1 \
+            || { log "hot-users: dpkg-divert --add failed"; rm -rf "$TMPH"; return 1; }
+        log "hot-users: diverted package binary to $SB_DISTRIB"
+    fi
+    # Stage next to the target and mv into place (atomic on one filesystem).
+    if ! install -m 0755 "$TMPH/sing-box-linux-$HU_ARCH" "$SB_BIN.hot-users-new" \
+       || ! mv -f "$SB_BIN.hot-users-new" "$SB_BIN"; then
+        log "hot-users: installing $SB_BIN failed"
+        rm -f "$SB_BIN.hot-users-new"
+        if [ "$HU_DIVERTED" -eq 0 ]; then
+            rm -f "$SB_BIN"
+            dpkg-divert --remove --rename --divert "$SB_DISTRIB" "$SB_BIN" >/dev/null 2>&1 \
+                && log "hot-users: diversion lifted again, package binary back at $SB_BIN"
+        fi
+        [ "$HU_PREV_NEW" -eq 1 ] && rm -f "$HOTUSERS_PREV"
+        rm -rf "$TMPH"; return 1
+    fi
+    rm -rf "$TMPH"
+    mkdir -p "$(dirname "$HOTUSERS_STATE")" 2>/dev/null
+    printf '%s' "$HOTUSERS_RELEASE" > "$HOTUSERS_STATE"
+    log "hot-users: installed $HOTUSERS_RELEASE at $SB_BIN (arch $HU_ARCH)"
+    metering_harvest
+    systemctl restart sing-box
+    if hotusers_healthy; then
+        log "hot-users: restarted onto $HOTUSERS_RELEASE, service healthy"
+        return 0
+    fi
+    log "hot-users: service unhealthy on $HOTUSERS_RELEASE, putting the previous binary back"
+    if hotusers_restore_previous; then
+        systemctl restart sing-box
+        hotusers_healthy && log "hot-users: previous binary back, service healthy" \
+            || log "hot-users: previous binary back, service STILL unhealthy"
+    fi
+    return 1
+}
+
+# Install this repo's edition of sing-monitor.sh, carrying over the seven
+# %PLACEHOLDER% values rendered into the current copy (API host, paths).
+# Idempotent: nothing happens when the rendered candidate equals what is there.
+hotusers_install_monitor() {
+    [ -s "$MONITOR" ] || { log "hot-users: no $MONITOR, skip monitor install"; return 1; }
+    TMPM=$(mktemp 2>/dev/null) || return 1
+    curl -fsSL --max-time 30 -o "$TMPM" "$XTPU_RAW/sing-monitor.sh" 2>/dev/null \
+        && grep -q '^harvest_stats()' "$TMPM" && grep -q '^reload_service()' "$TMPM" && grep -q '%API_SERVER%' "$TMPM" \
+        || { log "hot-users: monitor download failed"; rm -f "$TMPM"; return 1; }
+    for k in API_SERVER CONFIG_PATH USERS_PATH SCHEME_PATH TEMP_USERS TEMP_SCHEME LOCK_FILE; do
+        v=$(sed -n "s/^$k=\"\(.*\)\"$/\1/p" "$MONITOR" | head -n1)
+        [ -n "$v" ] || { log "hot-users: $k not found in current monitor, skip"; rm -f "$TMPM"; return 1; }
+        case "$v" in *'|'*|*'%'*|*'&'*) log "hot-users: unusable $k value, skip"; rm -f "$TMPM"; return 1 ;; esac
+        sed "s|%$k%|$v|g" "$TMPM" > "$TMPM.r" && mv "$TMPM.r" "$TMPM" || { rm -f "$TMPM" "$TMPM.r"; return 1; }
+    done
+    if grep -q '%\(API_SERVER\|CONFIG_PATH\|USERS_PATH\|SCHEME_PATH\|TEMP_USERS\|TEMP_SCHEME\|LOCK_FILE\)%' "$TMPM"; then
+        log "hot-users: unrendered placeholder, skip"; rm -f "$TMPM"; return 1
+    fi
+    dash -n "$TMPM" 2>/dev/null || { log "hot-users: candidate monitor fails dash -n, skip"; rm -f "$TMPM"; return 1; }
+    if cmp -s "$TMPM" "$MONITOR"; then rm -f "$TMPM"; return 0; fi
+    cp "$MONITOR" "$MONITOR.bak-$(date +%Y%m%d%H%M%S)" || { rm -f "$TMPM"; return 1; }
+    install -m 0755 "$TMPM" "$MONITOR" && log "hot-users: monitor script updated (previous kept as .bak-*)"
+    rm -f "$TMPM"
+    return 0
+}
+
+apply_hot_users() {
+    for c in jq curl dpkg-divert systemctl sha256sum install ss readlink; do
+        command -v "$c" >/dev/null 2>&1 || { log "hot-users: $c absent, skip"; return 0; }
+    done
+    [ -f "$CONFIG" ] || { log "hot-users: no config, skip"; return 0; }
+
+    HU_WANTED=0
+    if [ "$HOTUSERS_IPS" = "*" ]; then
+        HU_WANTED=1
+    else
+        HU_MYIP=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null)
+        [ -n "$HU_MYIP" ] || { log "hot-users: cannot learn public IP, skip"; return 0; }
+        for hip in $HOTUSERS_IPS; do [ "$HU_MYIP" = "$hip" ] && HU_WANTED=1; done
+    fi
+    [ -f "$HOTUSERS_HOLD" ] && HU_WANTED=0
+
+    if [ "$HU_WANTED" -eq 0 ]; then
+        if [ -f "$HOTUSERS_STATE" ] && hotusers_has_tag; then
+            log "hot-users: this node is no longer listed, putting the previous binary back"
+            metering_harvest
+            if hotusers_restore_previous; then
+                systemctl restart sing-box
+                hotusers_healthy && log "hot-users: previous binary back, service healthy" \
+                    || log "hot-users: previous binary back, service unhealthy"
+            fi
+        fi
+        return 0
+    fi
+
+    hotusers_install_binary
+    # Gate on what is at /usr/bin/sing-box now, not on whether today's install
+    # succeeded: the monitor edition is only worth having with the tag.
+    hotusers_has_tag || return 0
+    hotusers_install_monitor
+    return 0
+}
+apply_hot_users
 
 # ── 1. sing-box package update (unchanged behaviour) ──────────────────────────
 sudo -E apt-get -qq update

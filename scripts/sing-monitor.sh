@@ -2,14 +2,18 @@
 #
 # sing-box configuration monitor (node side), metering edition.
 #
-# VERBATIM copy of the template hydra's provisioner installs at
-# /usr/local/bin/sing-monitor.sh (hydra src/utils/server.rs,
-# install_monitor_script, v1.8.13), so a node provisioned by hydra and a node
-# upgraded in place by this repo's node-daily-maintenance.sh Job 4 run the same
-# script. Keep it that way: when hydra's template changes, re-copy it here.
+# Started as a VERBATIM copy of the template the provisioner installs at
+# /usr/local/bin/sing-monitor.sh (server.rs, install_monitor_script, v1.8.13),
+# so a node provisioned by the API and a node upgraded in place by this repo's
+# node-daily-maintenance.sh run the same script.
 # [v3 2026-09-05] The `harvest` entry point in main() used to be the one
-# repo-only addition; hydra's template now carries the identical lines, so
-# below this header the two files are byte-for-byte the same.
+# repo-only addition; the provisioner's template now carries the identical
+# lines.
+# [v5 2026-12-14 hot-users] This copy is now AHEAD of the provisioner's
+# template: everything marked [hot-users] below exists only here. A freshly
+# provisioned node gets the older template and is brought to this edition by
+# node-daily-maintenance.sh (Job 6) on its first maintenance run. The
+# provisioner's template should be re-copied from this file when convenient.
 #
 # Why the entry point: Job 4 must harvest the in-memory per-user counters
 # right before its daily `apt-get install sing-box` (the package postinst
@@ -186,11 +190,32 @@ fetch_scheme() {
     printf '%s' "$SCHEME_VALUE" > "$TEMP_SCHEME"
 }
 
+# [hot-users 2026-12-14] The user list in a canonical form: entries sorted, object
+# keys sorted. The API returns the entries in no particular order, and a list
+# that only changed its order is the same list.
+users_canonical() {
+    jq -cS 'if (.users | type) == "array" then .users |= sort else . end' "$1" 2>/dev/null
+}
+
 users_differ() {
     if jq -e '.inbounds[0].users == null or .inbounds[0].users == []' "$CONFIG_PATH" > /dev/null 2>&1; then
         return 0
     fi
-    ! cmp -s "$TEMP_USERS" "$USERS_PATH"
+    # [hot-users 2026-12-14] The compare used to be byte for byte, so the same
+    # users in another order counted as a change and cost every connected
+    # client a restart. Now: identical bytes -> same; otherwise the canonical
+    # forms decide, and if either cannot be computed the answer stays
+    # "different" as before. Was:
+    #   ! cmp -s "$TEMP_USERS" "$USERS_PATH"
+    if cmp -s "$TEMP_USERS" "$USERS_PATH"; then
+        return 1
+    fi
+    WANT_CANON=$(users_canonical "$TEMP_USERS")
+    HAVE_CANON=$(users_canonical "$USERS_PATH")
+    if [ -n "$WANT_CANON" ] && [ "$WANT_CANON" = "$HAVE_CANON" ]; then
+        return 1
+    fi
+    return 0
 }
 
 scheme_differ() {
@@ -285,6 +310,98 @@ restart_service() {
     fi
 }
 
+# [hot-users 2026-12-14] Applying a user list without restarting.
+#
+# A restart closes every client connection on the node. The user list changes
+# many times an hour (accounts start and expire), so every connected client
+# was being cut that often, for a change that concerned one other user.
+#
+# A sing-box built with the with_hot_users tag (installed by
+# node-daily-maintenance.sh, Job 6) applies a reload in place when nothing but
+# the users / padding scheme changed: no listener is closed and no session of
+# a user that is still listed is touched; sessions of removed users are closed.
+# It records the outcome of each reload request as one line
+#     <unix time in ns> <pid> <hot|full|error>
+# in the file reload.status in its working directory.
+#
+# The reload path is taken only when BOTH hold, otherwise the monitor restarts
+# exactly as before:
+#   * the installed binary prints the tag, and
+#   * the RUNNING process is that installed binary (a binary swapped on disk
+#     while the old one is still running shows up as "<path> (deleted)").
+# This matters because a binary WITHOUT the tag answers SIGHUP with a full
+# in-process reload, which is worse than a restart for connected clients.
+hot_reload_supported() {
+    command -v sing-box >/dev/null 2>&1 || return 1
+    sing-box version 2>/dev/null | grep -q 'with_hot_users' || return 1
+    HOT_PID=$(systemctl show -p MainPID --value sing-box 2>/dev/null)
+    case "$HOT_PID" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    HOT_EXE=$(sudo readlink "/proc/$HOT_PID/exe" 2>/dev/null)
+    [ -n "$HOT_EXE" ] || return 1
+    HOT_INSTALLED=$(readlink -f "$(command -v sing-box)" 2>/dev/null)
+    [ -n "$HOT_INSTALLED" ] || return 1
+    [ "$HOT_EXE" = "$HOT_INSTALLED" ] || return 1
+    HOT_DIR=$(sudo readlink "/proc/$HOT_PID/cwd" 2>/dev/null)
+    [ -n "$HOT_DIR" ] || return 1
+    return 0
+}
+
+# Ask the running sing-box to apply the configuration in place and wait (up to
+# 5 s) for it to confirm. Returns 0 only when the new configuration is known
+# to be in force; on anything else the caller restarts as before.
+# Call hot_reload_supported first: it sets HOT_PID and HOT_DIR.
+reload_service() {
+    log_message "User list changed. Applying it to the running sing-box (no restart)..."
+    HOT_STATUS="$HOT_DIR/reload.status"
+    HOT_T0=$(date +%s%N)
+    case "$HOT_T0" in
+        ''|*[!0-9]*) log_message "No nanosecond clock; not using the in-place path"; return 1 ;;
+    esac
+    if ! sudo systemctl reload sing-box; then
+        log_message "Reload request failed"
+        return 1
+    fi
+    HOT_I=0
+    while [ "$HOT_I" -lt 25 ]; do
+        HOT_LINE=$(sudo cat "$HOT_STATUS" 2>/dev/null)
+        HOT_S_TIME=${HOT_LINE%% *}
+        HOT_S_REST=${HOT_LINE#* }
+        HOT_S_PID=${HOT_S_REST%% *}
+        HOT_S_KIND=${HOT_S_REST#* }
+        case "$HOT_S_TIME" in
+            ''|*[!0-9]*) HOT_S_TIME=0 ;;
+        esac
+        if [ "$HOT_S_PID" = "$HOT_PID" ] && [ "$HOT_S_TIME" -ge "$HOT_T0" ]; then
+            case "$HOT_S_KIND" in
+                hot)
+                    log_message "User list applied without a restart"
+                    return 0
+                    ;;
+                full)
+                    # More than the user list differed from what was running,
+                    # so sing-box rebuilt itself in the same process.
+                    if [ "$(systemctl is-active sing-box 2>/dev/null)" = "active" ]; then
+                        log_message "Configuration applied by a full in-process reload"
+                        return 0
+                    fi
+                    log_message "Full in-process reload left the service inactive"
+                    return 1
+                    ;;
+                *)
+                    log_message "sing-box refused the reload ($HOT_S_KIND)"
+                    return 1
+                    ;;
+            esac
+        fi
+        HOT_I=$((HOT_I + 1))
+        sleep 0.2
+    done
+    log_message "No confirmation of the in-place apply within 5s"
+    return 1
+}
+
 check_lock() {
     if [ -f "$LOCK_FILE" ]; then
         PID=$(cat "$LOCK_FILE")
@@ -328,6 +445,9 @@ main() {
     fi
 
     NEED_RESTART=0
+    # [hot-users 2026-12-14] 1 = something other than the user list / padding
+    # scheme changed, which always takes a restart.
+    NEED_FULL=0
 
     fetch_users || exit 1
     fetch_scheme || exit 1
@@ -350,6 +470,7 @@ main() {
     if acme_differ; then
         if update_acme; then
             NEED_RESTART=1
+            NEED_FULL=1
         else
             log_message "Failed to update ACME token; keeping the existing one"
         fi
@@ -361,6 +482,16 @@ main() {
             cp "$USERS_BACKUP" "$USERS_PATH"
             cp "$SCHEME_BACKUP" "$SCHEME_PATH"
             exit 1
+        fi
+        # [hot-users 2026-12-14] Only users / padding changed and the running
+        # sing-box can take them in place: no restart, no connection closed
+        # (and the counters stay in memory, so no harvest is needed). Anything
+        # short of a confirmed apply falls through to the restart below.
+        if [ "$NEED_FULL" -eq 0 ] && hot_reload_supported; then
+            if reload_service; then
+                exit 0
+            fi
+            log_message "Falling back to a restart"
         fi
         # [added v1.8.13 2026-09-06] the per-user counters live in sing-box's
         # memory and die with the restart: harvest them into pending first.
