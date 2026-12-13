@@ -726,8 +726,16 @@ apply_hot_users
 # costs one restart, and the same health gate (service, port, TLS handshake)
 # decides between keeping it and taking it out again. A node where the gate
 # failed is not tried again (CARRIER_FAILED); remove that file to retry.
-CARRIER_IPS="162.128.85.149"
-CARRIER_ALL_FROM=""                                  # UTC date YYYYMMDD; empty = never
+# [v6 2026-12-14] was: CARRIER_IPS="162.128.85.149"   (canary) and CARRIER_ALL_FROM=""
+# Canary verified on that node with live traffic, measured through a real
+# client with the test device: before the rule 15 of 50 flows never got an
+# answer in 5 tries; after it 100 of 100 did (69 at the first try, 21 at the
+# second, 9 at the third, 1 at the fourth). A real client's flow that landed on
+# a dead combination was closed within the same second and its next flow
+# worked. Second wave: the same nodes as Job 6; the fleet follows on the same
+# date as Job 6, so that no node applies user lists in place without this.
+CARRIER_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
+CARRIER_ALL_FROM="20261215"                          # UTC date YYYYMMDD; empty = never
 CARRIER_HOLD="/etc/sing-box/carrier-connect.off"     # touch to keep this node off (and revert it); rm to re-enable
 CARRIER_FAILED="/var/lib/sing-monitor/carrier-connect.failed"
 CARRIER_RULE='{"network":"udp","port":2408,"action":"route-options","udp_connect":true}'
