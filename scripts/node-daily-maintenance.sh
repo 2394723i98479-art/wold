@@ -414,7 +414,12 @@ ensure_poller_timeouts
 #
 # Rollout: one node first, then a few, then the fleet -- by editing the list.
 # A single "*" means every node.
-HOTUSERS_IPS="162.128.85.149"                        # canary
+# [v5 2026-12-14] was: HOTUSERS_IPS="162.128.85.149"      # canary
+# Canary verified on that node with live traffic: installed 00:26, user list
+# changes at 00:32 and 00:34 applied in place (same process, no tunnelled UDP
+# flow lost its source port, an outside probe through the node saw no gap).
+# Second wave: the busiest node of two more providers and one metered node.
+HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5"
 HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"     # GitHub Release tag of this repo
 HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
 HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
