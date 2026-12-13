@@ -435,8 +435,16 @@ ensure_poller_timeouts
 # Second wave: the busiest node of two more providers and one metered node.
 # [v5 2026-12-14] was: HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5"
 # Plus the other metered node, switched by hand like the first one.
-HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
-HOTUSERS_ALL_FROM="20261215"                         # UTC date; empty = never
+# [v6.1 2026-12-14 pause] was: HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
+#                         and: HOTUSERS_ALL_FROM="20261215"
+# A review of the failure paths of Jobs 6 and 7 (what happens when a way back
+# itself fails) found defects that could leave a node without a binary or with
+# a change it can no longer take out. Nothing is wrong on the three nodes that
+# run this, and they stay listed. The two listed nodes that had not switched
+# yet are taken out and the date gate is emptied until those paths are
+# reworked; both return with that rework.
+HOTUSERS_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
+HOTUSERS_ALL_FROM=""                                 # UTC date; empty = never
 HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"     # GitHub Release tag of this repo
 HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
 HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
@@ -734,8 +742,11 @@ apply_hot_users
 # a dead combination was closed within the same second and its next flow
 # worked. Second wave: the same nodes as Job 6; the fleet follows on the same
 # date as Job 6, so that no node applies user lists in place without this.
-CARRIER_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
-CARRIER_ALL_FROM="20261215"                          # UTC date YYYYMMDD; empty = never
+# [v6.1 2026-12-14 pause] was: CARRIER_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
+#                         and: CARRIER_ALL_FROM="20261215"
+# Paused together with Job 6, for the same reason (see the note there).
+CARRIER_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
+CARRIER_ALL_FROM=""                                  # UTC date YYYYMMDD; empty = never
 CARRIER_HOLD="/etc/sing-box/carrier-connect.off"     # touch to keep this node off (and revert it); rm to re-enable
 CARRIER_FAILED="/var/lib/sing-monitor/carrier-connect.failed"
 CARRIER_RULE='{"network":"udp","port":2408,"action":"route-options","udp_connect":true}'
