@@ -406,20 +406,36 @@ ensure_poller_timeouts
 # Fail-open at every step, same rules as Job 4. Additional gates before the
 # node is touched: the pinned sha256 (mandatory here), both build tags in
 # `sing-box version`, and `sing-box check` of the node's real configuration by
-# the candidate binary. After the restart a health gate (service active and
-# the inbound port listening) decides between keeping and rolling back.
+# the candidate binary. After the restart a health gate decides between
+# keeping and rolling back: the service is active, the inbound port is
+# listening and, when a TLS handshake on that port returned a certificate
+# before the change, it does so again afterwards. A release that failed the
+# gate on a node is not tried there again (HOTUSERS_FAILED); remove that file
+# to retry.
+#
+# Each node fetches one small marker file from the release when it has
+# switched over (installed.txt) or has put the previous binary back
+# (restored.txt). The download counters of those two release assets are the
+# fleet-wide view of the rollout; nothing else is reported anywhere.
 #
 # The hot-users binary carries with_v2ray_api as well, so on a metered node it
 # takes the place of Job 4's binary; Job 4 sees its tag and leaves it alone.
 #
 # Rollout: one node first, then a few, then the fleet -- by editing the list.
-# A single "*" means every node.
+# A single "*" means every node. HOTUSERS_ALL_FROM is a date gate on top of
+# the list: from that UTC date (YYYYMMDD) on, every node counts as listed, so
+# the fleet follows by itself after the listed nodes have run for a while.
+# To stop the fleet from following, empty HOTUSERS_ALL_FROM before that date;
+# to take one node out at any time, touch its hold file.
 # [v5 2026-12-14] was: HOTUSERS_IPS="162.128.85.149"      # canary
 # Canary verified on that node with live traffic: installed 00:26, user list
 # changes at 00:32 and 00:34 applied in place (same process, no tunnelled UDP
 # flow lost its source port, an outside probe through the node saw no gap).
 # Second wave: the busiest node of two more providers and one metered node.
-HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5"
+# [v5 2026-12-14] was: HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5"
+# Plus the other metered node, switched by hand like the first one.
+HOTUSERS_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
+HOTUSERS_ALL_FROM="20261215"                         # UTC date; empty = never
 HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"     # GitHub Release tag of this repo
 HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
 HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
@@ -427,6 +443,7 @@ HOTUSERS_BASE="https://github.com/2394723i98479-art/wold/releases/download/$HOTU
 HOTUSERS_STATE="/var/lib/sing-monitor/hot-users.release"
 HOTUSERS_HOLD="/etc/sing-box/hot-users.off"          # touch to keep this node off (and revert it); rm to re-enable
 HOTUSERS_PREV="/usr/bin/sing-box.before-hot-users"   # the diverted custom binary this job replaced, if there was one
+HOTUSERS_FAILED="/var/lib/sing-monitor/hot-users.failed"   # release that failed its health gate here; rm to retry
 
 hotusers_has_tag() {
     "$SB_BIN" version 2>/dev/null | grep -q with_hot_users
@@ -453,6 +470,33 @@ hotusers_healthy() {
         n=$((n+1)); sleep 2
     done
     return 1
+}
+
+# A TLS handshake on the inbound port, with the configured server name, returns
+# a certificate. Used before and after the switch; only a probe that worked
+# before can fail the gate afterwards. $1 = how many tries, 3 s apart.
+hotusers_tls_probe() {
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v timeout >/dev/null 2>&1 || return 1
+    HU_SNI=$(jq -r '.inbounds[0].tls.server_name // empty' "$CONFIG" 2>/dev/null)
+    [ -n "$HU_SNI" ] || return 1
+    HU_TPORT=$(jq -r '.inbounds[0].listen_port // 443' "$CONFIG" 2>/dev/null)
+    case "$HU_TPORT" in ''|*[!0-9]*) HU_TPORT=443 ;; esac
+    t=0
+    while [ "$t" -lt "${1:-1}" ]; do
+        if echo | timeout 8 openssl s_client -connect "127.0.0.1:$HU_TPORT" -servername "$HU_SNI" 2>/dev/null \
+            | grep -q 'BEGIN CERTIFICATE'; then
+            return 0
+        fi
+        t=$((t+1)); [ "$t" -lt "${1:-1}" ] && sleep 3
+    done
+    return 1
+}
+
+# Count this node in the release's download counters (see the header).
+hotusers_note() {
+    curl -fsSL --max-time 10 -o /dev/null "$HOTUSERS_BASE/$1.txt" 2>/dev/null
+    return 0
 }
 
 # Download the release binary for this arch into $1 and prove it is the pinned
@@ -508,6 +552,10 @@ hotusers_install_binary() {
         fi
         return 0
     fi
+    if [ "$(cat "$HOTUSERS_FAILED" 2>/dev/null)" = "$HOTUSERS_RELEASE" ]; then
+        log "hot-users: $HOTUSERS_RELEASE failed its health gate on this node before, not trying again (rm $HOTUSERS_FAILED to retry)"
+        return 1
+    fi
     jq -e '.inbounds[0].type == "anytls"' "$CONFIG" >/dev/null 2>&1 \
         || { log "hot-users: first inbound is not anytls, skip"; return 1; }
     HU_DIVERTED=0
@@ -521,6 +569,8 @@ hotusers_install_binary() {
     [ -x "$SB_BIN" ] || { log "hot-users: no binary at $SB_BIN, skip"; return 1; }
     TMPH=$(mktemp -d 2>/dev/null) || return 1
     if ! hotusers_fetch_release "$TMPH"; then rm -rf "$TMPH"; return 1; fi
+    HU_TLS_BEFORE=0
+    hotusers_tls_probe 2 && HU_TLS_BEFORE=1
     # The way back. Already diverted: a custom binary sits at $SB_BIN. If it is
     # Job 4's, keep a copy; if it is an earlier release of this job, the copy
     # kept back then (if any) stays the way back. Not diverted: the package's
@@ -558,16 +608,26 @@ hotusers_install_binary() {
     log "hot-users: installed $HOTUSERS_RELEASE at $SB_BIN (arch $HU_ARCH)"
     metering_harvest
     systemctl restart sing-box
-    if hotusers_healthy; then
-        log "hot-users: restarted onto $HOTUSERS_RELEASE, service healthy"
+    HU_GATE_FAIL=""
+    if ! hotusers_healthy; then
+        HU_GATE_FAIL="service not active or port not listening"
+    elif [ "$HU_TLS_BEFORE" -eq 1 ] && ! hotusers_tls_probe 10; then
+        HU_GATE_FAIL="TLS handshake returned a certificate before the switch and does not now"
+    fi
+    if [ -z "$HU_GATE_FAIL" ]; then
+        rm -f "$HOTUSERS_FAILED"
+        log "hot-users: restarted onto $HOTUSERS_RELEASE, service healthy (tls probe before: $HU_TLS_BEFORE)"
+        hotusers_note installed
         return 0
     fi
-    log "hot-users: service unhealthy on $HOTUSERS_RELEASE, putting the previous binary back"
+    log "hot-users: unhealthy on $HOTUSERS_RELEASE ($HU_GATE_FAIL), putting the previous binary back"
+    printf '%s' "$HOTUSERS_RELEASE" > "$HOTUSERS_FAILED"
     if hotusers_restore_previous; then
         systemctl restart sing-box
         hotusers_healthy && log "hot-users: previous binary back, service healthy" \
             || log "hot-users: previous binary back, service STILL unhealthy"
     fi
+    hotusers_note restored
     return 1
 }
 
@@ -604,7 +664,15 @@ apply_hot_users() {
     [ -f "$CONFIG" ] || { log "hot-users: no config, skip"; return 0; }
 
     HU_WANTED=0
+    HU_TODAY=$(date -u +%Y%m%d 2>/dev/null)
+    case "$HU_TODAY" in ''|*[!0-9]*) HU_TODAY=0 ;; esac
+    case "$HOTUSERS_ALL_FROM" in
+        ''|*[!0-9]*) HU_GATE=0 ;;
+        *) HU_GATE=1 ;;
+    esac
     if [ "$HOTUSERS_IPS" = "*" ]; then
+        HU_WANTED=1
+    elif [ "$HU_GATE" -eq 1 ] && [ "$HU_TODAY" -ge "$HOTUSERS_ALL_FROM" ]; then
         HU_WANTED=1
     else
         HU_MYIP=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null)
