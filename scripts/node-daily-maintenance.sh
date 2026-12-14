@@ -745,7 +745,16 @@ apply_hot_users
 # [v6.1 2026-12-14 pause] was: CARRIER_IPS="162.128.85.149 198.98.49.7 185.44.67.235 168.222.243.5 64.205.176.209"
 #                         and: CARRIER_ALL_FROM="20261215"
 # Paused together with Job 6, for the same reason (see the note there).
-CARRIER_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
+# [v6.2 2026-12-14 withdrawn] was: CARRIER_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
+# Withdrawn everywhere. With this rule the engine reads the flow from a connected
+# socket in batches and hands a whole batch to the stream in one write; once a
+# batch is larger than 65535 bytes the frame length wraps and the client side of
+# the session falls out of step (reproduced: bursts of 60 full-size packets break
+# the session, the same bursts without the rule do not). The rule may only come
+# back together with an engine that never hands the stream more than one frame
+# can carry. An empty list makes every node that still has the rule take it out
+# on its next run (one restart).
+CARRIER_IPS=""
 CARRIER_ALL_FROM=""                                  # UTC date YYYYMMDD; empty = never
 CARRIER_HOLD="/etc/sing-box/carrier-connect.off"     # touch to keep this node off (and revert it); rm to re-enable
 CARRIER_FAILED="/var/lib/sing-monitor/carrier-connect.failed"
