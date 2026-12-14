@@ -15,6 +15,7 @@
 #   5. Poller curl timeouts (runs after 4, before 1). [added v4 2026-09-09]
 #   6. User lists without a restart (canary rollout; runs after 5, before 1). [added v5 2026-12-14]
 #   7. Tunnelled WireGuard flows: act on "port unreachable" (canary rollout; runs after 6, before 1). [added v6 2026-12-14]
+#      [v6.3 2026-12-14] only next to a binary of Job 6 that lists the build tag with_stream_write_limit.
 #
 # Why (3) exists: /v1/server/config is fetched exactly once, by the installer.
 # Nodes provisioned before the Cloudflare token was rotated still hold the
@@ -445,9 +446,20 @@ ensure_poller_timeouts
 # reworked; both return with that rework.
 HOTUSERS_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
 HOTUSERS_ALL_FROM=""                                 # UTC date; empty = never
-HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"     # GitHub Release tag of this repo
-HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
-HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
+# [v6.3 2026-12-14] was: HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r1"
+#                   and: HOTUSERS_SHA256_AMD64="a39aae1d8c3b9bd4a5f3984ea88bc247f1b7bad468505820a74f7e6366753ace"
+#                   and: HOTUSERS_SHA256_ARM64="d3676a8577332e8cce094c2ac4ee159232942e13acfaffb8055f54addeb15c32"
+# r2 is r1 plus one change: a write to a client's stream that is longer than
+# one frame can carry (65535 bytes) is cut into consecutive frames instead of
+# going out under a wrapped length (Job 7 says what that defect did). The
+# binary lists a third build tag for it, with_stream_write_limit, and wherever
+# the text above speaks of the two tags of a release, the gates now ask for all
+# three. A node on r1 moves to r2 on its next run: one restart for the binary,
+# the same gates, and the binary kept from before r1 stays the way back. Where
+# Job 7 then adds its rule, that is a second restart.
+HOTUSERS_RELEASE="sing-box-v1.14.9-hot-users-r2"     # GitHub Release tag of this repo
+HOTUSERS_SHA256_AMD64="c5a774255aa70e80bba214b066d6f8428e38f7c6e5764ede1a0b987c323b2065"
+HOTUSERS_SHA256_ARM64="016da74df9e45f8379a656b7098cc7b53fbaad0c62e80def3de2408867e07b60"
 HOTUSERS_BASE="https://github.com/2394723i98479-art/wold/releases/download/$HOTUSERS_RELEASE"
 HOTUSERS_STATE="/var/lib/sing-monitor/hot-users.release"
 HOTUSERS_HOLD="/etc/sing-box/hot-users.off"          # touch to keep this node off (and revert it); rm to re-enable
@@ -527,6 +539,12 @@ hotusers_fetch_release() {
         || { log "hot-users: downloaded binary lacks with_hot_users, refusing"; return 1; }
     "$1/sing-box-linux-$HU_ARCH" version 2>/dev/null | grep -q with_v2ray_api \
         || { log "hot-users: downloaded binary lacks with_v2ray_api, refusing"; return 1; }
+    # [v6.3] From r2 on a release of this job carries the write limit as well.
+    # Job 7 relies on this gate: the install below restarts the service with
+    # whatever rules the config holds, so a binary without the limit must never
+    # get past here while Job 7's rule can be in place.
+    "$1/sing-box-linux-$HU_ARCH" version 2>/dev/null | grep -q with_stream_write_limit \
+        || { log "hot-users: downloaded binary lacks with_stream_write_limit, refusing"; return 1; }
     "$1/sing-box-linux-$HU_ARCH" check -c "$CONFIG" >/dev/null 2>&1 \
         || { log "hot-users: downloaded binary rejects this node's config, refusing"; return 1; }
     return 0
@@ -631,6 +649,12 @@ hotusers_install_binary() {
     fi
     log "hot-users: unhealthy on $HOTUSERS_RELEASE ($HU_GATE_FAIL), putting the previous binary back"
     printf '%s' "$HOTUSERS_RELEASE" > "$HOTUSERS_FAILED"
+    # [v6.3] The binary that comes back has no write limit, so Job 7's rule
+    # leaves the config first (carrier_rule_out) and the one restart below
+    # loads both changes. The service is unhealthy here, so the binary goes
+    # back whether or not that worked; where it did not, Job 7 takes the rule
+    # out right after this job, with a restart of its own.
+    carrier_rule_out
     if hotusers_restore_previous; then
         systemctl restart sing-box
         hotusers_healthy && log "hot-users: previous binary back, service healthy" \
@@ -694,10 +718,28 @@ apply_hot_users() {
         if [ -f "$HOTUSERS_STATE" ] && hotusers_has_tag; then
             log "hot-users: this node is no longer listed, putting the previous binary back"
             metering_harvest
+            # [v6.3] Job 7's rule leaves the config first, while the binary it
+            # needs is still in place, so that the one restart below loads both
+            # changes. If the rule cannot be taken out, the binary stays for
+            # this run. If the binary then cannot be put back, the rule returns
+            # to the file (the running engine never dropped it).
+            HU_RULE_OUT=0
+            if carrier_has_rule; then
+                if carrier_rule_out; then
+                    HU_RULE_OUT=1
+                else
+                    log "hot-users: the binary stays for this run, Job 7's rule has to leave first"
+                    return 0
+                fi
+            fi
             if hotusers_restore_previous; then
                 systemctl restart sing-box
                 hotusers_healthy && log "hot-users: previous binary back, service healthy" \
                     || log "hot-users: previous binary back, service unhealthy"
+            # [v6.3] next three lines
+            elif [ "$HU_RULE_OUT" -eq 1 ] && carrier_engine_ready; then
+                carrier_write "$CARRIER_ADD" \
+                    && log "carrier: rule back in the config, the binary did not change"
             fi
         fi
         return 0
@@ -710,7 +752,10 @@ apply_hot_users() {
     hotusers_install_monitor
     return 0
 }
-apply_hot_users
+# [v6.3 2026-12-14] was: apply_hot_users      (called here)
+# Job 6 now uses helpers that are defined with Job 7 (carrier_rule_out and
+# others), so it is called further down, after those definitions and right
+# before Job 7, in the same order as before. Nothing runs in between.
 
 # ── 7. Tunnelled WireGuard to Cloudflare: act on "port unreachable" ───────────
 # [added v6 2026-12-14] Clients tunnel a WireGuard flow to the WARP endpoint
@@ -754,13 +799,38 @@ apply_hot_users
 # back together with an engine that never hands the stream more than one frame
 # can carry. An empty list makes every node that still has the rule take it out
 # on its next run (one restart).
-CARRIER_IPS=""
+# [v6.3 2026-12-14] was: CARRIER_IPS=""
+# Back on the nodes that run the engine of Job 6, now that its release r2 never
+# hands a stream more than one frame can carry. Checked before this went out,
+# on a test machine set up like a node, with a client sending bursts through
+# the rule: r1 with the rule lost the session at the fourth burst of 60
+# full-size packets; r2 with the rule delivered bursts of 47 to 3000 packets
+# undamaged and the session stayed up, and so did bulk transfers on several
+# streams of one session.
+# From this version on the rule also depends on the binary:
+#   * it is added only where /usr/bin/sing-box lists the build tag
+#     with_stream_write_limit (carrier_engine_ready);
+#   * found next to a binary without that tag, it is taken out, before the
+#     lists or the public IP are even looked at, and that is not undone;
+#   * when Job 6 puts a binary without the tag back, the rule leaves the config
+#     first (carrier_rule_out), so that the restart onto that binary loads a
+#     config without it. Should that fail while a broken release has to be
+#     taken out anyway, the second point repairs it right after.
+CARRIER_IPS="162.128.85.149 168.222.243.5 64.205.176.209"
 CARRIER_ALL_FROM=""                                  # UTC date YYYYMMDD; empty = never
 CARRIER_HOLD="/etc/sing-box/carrier-connect.off"     # touch to keep this node off (and revert it); rm to re-enable
 CARRIER_FAILED="/var/lib/sing-monitor/carrier-connect.failed"
 CARRIER_RULE='{"network":"udp","port":2408,"action":"route-options","udp_connect":true}'
 CARRIER_ADD='.route.rules = ([$r] + (.route.rules // []))'
 CARRIER_DEL='.route.rules = [(.route.rules // [])[] | select(. != $r)] | if .route.rules == [] then del(.route.rules) else . end | if .route == {} then del(.route) else . end'
+CARRIER_ENGINE_TAG="with_stream_write_limit"         # [v6.3] build tag of a binary the rule may run on
+
+# [v6.3] With the rule the engine reads the flow in batches and writes a whole
+# batch to the client's stream at once. Only a binary that cuts such a write
+# into frames may run with it, and that binary lists this build tag.
+carrier_engine_ready() {
+    "$SB_BIN" version 2>/dev/null | grep -q "$CARRIER_ENGINE_TAG"
+}
 
 carrier_has_rule() {
     jq -e --argjson r "$CARRIER_RULE" 'any(.route.rules[]?; . == $r)' "$CONFIG" >/dev/null 2>&1
@@ -829,6 +899,12 @@ carrier_change() {
         log "carrier: $3, restarted, service healthy (tls probe before: $CR_TLS_BEFORE)"
         return 0
     fi
+    # [v6.3] No undo filter: the change stays. Taking the rule away from a
+    # binary that must not have it is never undone.
+    if [ -z "$2" ]; then
+        log "carrier: unhealthy after the change ($CR_FAIL); the change stays"
+        return 2
+    fi
     log "carrier: unhealthy after the change ($CR_FAIL), undoing it"
     # Undo with the inverse filter on the current file, not with an old copy:
     # the monitor may have written a newer user list in the meantime.
@@ -840,12 +916,36 @@ carrier_change() {
     return 2
 }
 
+# [v6.3] For Job 6, before it puts a binary without the write limit back at
+# $SB_BIN: the rule leaves the config file, with no restart here. The caller
+# restarts once, onto the other binary and the config without the rule.
+# Returns 1 when the rule is still in the file afterwards.
+carrier_rule_out() {
+    carrier_has_rule || return 0
+    if carrier_write "$CARRIER_DEL"; then
+        log "carrier: udp_connect rule for UDP 2408 taken out of the config ahead of the binary change"
+        return 0
+    fi
+    log "carrier: the rule could not be taken out of the config"
+    return 1
+}
+
 apply_carrier_connect() {
     for c in jq systemctl ss sed; do
         command -v "$c" >/dev/null 2>&1 || { log "carrier: $c absent, skip"; return 0; }
     done
     [ -f "$CONFIG" ] || { log "carrier: no config, skip"; return 0; }
     [ -x "$SB_BIN" ] || { log "carrier: no binary at $SB_BIN, skip"; return 0; }
+
+    # [v6.3] Before anything else, whatever the lists say and even when the
+    # public IP cannot be learned: a rule next to a binary without the write
+    # limit is taken out, and that is never undone.
+    CR_READY=1
+    carrier_engine_ready || CR_READY=0
+    if [ "$CR_READY" -eq 0 ] && carrier_has_rule; then
+        carrier_change "$CARRIER_DEL" "" "udp_connect rule for UDP 2408 removed (the binary at $SB_BIN has no $CARRIER_ENGINE_TAG)"
+        return 0
+    fi
 
     CR_WANTED=0
     CR_TODAY=$(date -u +%Y%m%d 2>/dev/null)
@@ -864,6 +964,11 @@ apply_carrier_connect() {
         for cip in $CARRIER_IPS; do [ "$CR_MYIP" = "$cip" ] && CR_WANTED=1; done
     fi
     [ -f "$CARRIER_HOLD" ] && CR_WANTED=0
+    # [v6.3] Listed, but the binary has no write limit: not added.
+    if [ "$CR_WANTED" -eq 1 ] && [ "$CR_READY" -eq 0 ]; then
+        log "carrier: the binary at $SB_BIN has no $CARRIER_ENGINE_TAG, rule not added"
+        return 0
+    fi
 
     if [ "$CR_WANTED" -eq 0 ]; then
         carrier_has_rule || return 0
@@ -887,6 +992,7 @@ apply_carrier_connect() {
     esac
     return 0
 }
+apply_hot_users          # [v6.3] moved here from the end of Job 6, see the note there
 apply_carrier_connect
 
 # ── 1. sing-box package update (unchanged behaviour) ──────────────────────────
