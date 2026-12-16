@@ -598,9 +598,13 @@ ensure_poller_timeouts
 # Listed by address: the three nodes of v6.3. Listed by digest: four more, on
 # two other providers, among them one that still runs an older edition of the
 # monitor. The dates stay empty until those four have run for a day.
+# 2026-12-16: the four switched between 00:05 and 08:25 UTC, nothing was taken
+# back, and the three from before have run for two days without a restart. The
+# dates are set: half of the nodes a day after the first two of the four, the
+# rest a day later.
 ROLLOUT_IPS="162.128.85.149 168.222.243.5 64.205.176.209 h:7bad92a43fbfaa68 h:94bdc660a32a6bd9 h:0e98c2f50102e623 h:59d5db2466c92f87"
-ROLLOUT_HALF_FROM=""                                 # UTC date: nodes whose address ends in an even digit; empty = never
-ROLLOUT_ALL_FROM=""                                  # UTC date: every node; empty = never
+ROLLOUT_HALF_FROM="20261217"                         # UTC date: nodes whose address ends in an even digit; empty = never
+ROLLOUT_ALL_FROM="20261218"                          # UTC date: every node; empty = never
 ROLLOUT_FREEZE=""                                    # "1" = Jobs 6 and 7 leave every node as it is; empty = normal
 ROLLOUT_IP=""
 ROLLOUT_IP_ASKED=0
