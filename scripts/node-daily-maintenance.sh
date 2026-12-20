@@ -19,6 +19,7 @@
 #      [v8 2026-12-14] was: "6 ... (canary rollout; runs after 5, before 1)" and
 #      "7 ... (canary rollout; runs after 6, before 1)". The two are rolled out
 #      together now, from one list; see "Shared by Jobs 6 and 7".
+#   8. Small TCP segments on the inbound port, in both directions (staged rollout; runs after 7, before 1). [added v9 2026-12-21]
 #
 # Why (3) exists: /v1/server/config is fetched exactly once, by the installer.
 # Nodes provisioned before the Cloudflare token was rotated still hold the
@@ -2540,6 +2541,336 @@ apply_hot_users
 apply_carrier_connect
 rollout_reconcile
 rollout_last_look
+
+# ── 8. Small TCP segments on the inbound port (staged rollout) ────────────────
+# [added v9 2026-12-21] On some client routes, TCP packets of full size (1500
+# bytes) sent towards a node are dropped without notice for minutes at a time
+# while smaller packets arrive. Nothing reports it: no "fragmentation needed"
+# comes back and a ping of that size passes. Measured on 2026-12-21 at both
+# ends of one such route: in nine minutes not one segment of 1400 bytes or more
+# reached the node, every one up to 1283 bytes did, and the same TLS hello that
+# got no answer in full-size segments was answered at once on a connection that
+# used segments of 1188 in both directions. A client whose hello does not fit
+# one small packet cannot connect at all in those minutes, and every upload
+# stalls.
+#
+# What it does on a listed node: every connection that arrives on the inbound
+# port uses segments of at most SEG_SIZE bytes in both directions. One nftables
+# table with two rules, each of which rewrites the "maximum segment size"
+# option of one handshake packet:
+#   input   the client's SYN, so that the node sends small segments;
+#   output  the node's SYN-ACK, so that the client sends small segments.
+# A size is only ever lowered. No connection tracking, no restart of sing-box,
+# no change to its config, to the node's own outgoing connections or to other
+# ports. Connections that are already open keep what they have. A small unit
+# loads the table again after a reboot.
+#
+# What a run does, by what it finds:
+#   listed, no hold file      table and unit in place (later runs change
+#                             nothing)
+#   not listed                table, unit and rule file removed
+#   SEG_HOLD present          as "not listed", also on a night when the node's
+#                             address cannot be found out
+#   the gate fails            removed again. Marked as failed here at once when
+#                             the table or the unit is the reason; when the
+#                             service is, only after three such runs in a row
+#                             (rm the marker to retry)
+#   no nft, or the node's     nothing changes; counted once as skipped
+#   nft refuses the rules
+#   address unknown           nothing changes
+#   SEG_FREEZE="1"            nothing changes anywhere
+# The gate: the table lists both rules, the unit is enabled, sing-box is active
+# with its port listening, and a TLS handshake that returned a certificate
+# before still does (that handshake runs over the loopback interface and
+# through both rules).
+#
+# Stopping and taking back: SEG_FREEZE="1" leaves this job on every node as it
+# stands (ROLLOUT_FREEZE of Jobs 6 and 7 does not reach it). The list and the
+# dates work as theirs do: a date that has passed is part of what lists a node;
+# emptying it later un-lists the nodes that followed by it, and they remove the
+# table on their next run. One node: its hold file.
+#
+# Listed by digest: two nodes that carried the rules by hand since 2026-12-20
+# UTC.
+SEG_IPS="h:740d490be485c9d4 h:5d6a9662ba734942"                                  # by address, or h:<first 16 hex digits of sha256 of the address>
+SEG_HALF_FROM="20261222"                      # UTC date: nodes whose address ends in an even digit; empty = never
+SEG_ALL_FROM="20261223"                        # UTC date: every node; empty = never
+SEG_FREEZE=""                                        # "1" = this job leaves every node as it is
+SEG_SIZE=1200
+SEG_TABLE="segsize"
+SEG_HOLD="/etc/sing-box/segment-size.off"            # touch to keep this node off (and revert it); rm to re-enable
+SEG_RULES="/etc/sing-box/segment-size.nft"
+SEG_UNIT_NAME="segment-size.service"
+SEG_UNIT="/etc/systemd/system/$SEG_UNIT_NAME"
+SEG_WANTS="/etc/systemd/system/multi-user.target.wants/$SEG_UNIT_NAME"
+SEG_STATE="/var/lib/sing-monitor/segment-size.state"
+SEG_FAILED="/var/lib/sing-monitor/segment-size.failed"     # this job failed its gate here; rm to retry
+SEG_SKIPPED="/var/lib/sing-monitor/segment-size.skipped"   # counted once as "cannot be done here"
+SEG_TOKEN="r1"                                       # what the markers must contain to count; change it and every node tries again
+SEG_RELEASE="segment-size-r1"                        # release of this repo that holds the marker files
+SEG_BASE="https://github.com/2394723i98479-art/wold/releases/download/$SEG_RELEASE"
+SEG_NFT=""
+
+# Count this node in the release's download counters: segment-installed,
+# segment-removed, segment-restored, segment-skipped, segment-attention.
+seg_note() {
+    curl -fsSL --max-time 10 -o /dev/null "$SEG_BASE/$1.txt" 2>/dev/null
+    return 0
+}
+
+seg_nft() {
+    SEG_NFT=$(command -v nft 2>/dev/null)
+    [ -n "$SEG_NFT" ] || { [ -x /usr/sbin/nft ] && SEG_NFT=/usr/sbin/nft; }
+    [ -n "$SEG_NFT" ]
+}
+
+# The rule file for port $1. Loading it replaces the table in one transaction.
+# Each rule carries a comment that names the port and the size; seg_loaded
+# looks for those, so it does not depend on how a version of nft prints ports
+# and flags.
+seg_text() {
+    printf '%s\n' \
+        "# Written by the node maintenance script (job 8); it is rewritten, do not edit." \
+        "# Off switch for this node: touch $SEG_HOLD" \
+        "table inet $SEG_TABLE" \
+        "delete table inet $SEG_TABLE" \
+        "table inet $SEG_TABLE {" \
+        "	chain in {" \
+        "		type filter hook input priority mangle; policy accept;" \
+        "		tcp dport $1 tcp flags & (syn | ack) == syn tcp option maxseg size > $SEG_SIZE counter tcp option maxseg size set $SEG_SIZE comment \"seg-in-$1-$SEG_SIZE\"" \
+        "	}" \
+        "	chain out {" \
+        "		type filter hook output priority mangle; policy accept;" \
+        "		tcp sport $1 tcp flags & (syn | ack) == syn | ack tcp option maxseg size > $SEG_SIZE counter tcp option maxseg size set $SEG_SIZE comment \"seg-out-$1-$SEG_SIZE\"" \
+        "	}" \
+        "}"
+}
+
+# After=nftables.service: where a node has that distribution service enabled,
+# its rule set begins with "flush ruleset" and has to come first at boot. The
+# line does nothing where the service does not exist. TimeoutStartSec: a
+# oneshot unit has no limit of its own, and the run that starts it would wait
+# with it.
+seg_unit_text() {
+    printf '%s\n' \
+        "[Unit]" \
+        "Description=Small TCP segments on the inbound port (node maintenance, job 8)" \
+        "ConditionPathExists=$SEG_RULES" \
+        "After=nftables.service" \
+        "" \
+        "[Service]" \
+        "Type=oneshot" \
+        "RemainAfterExit=yes" \
+        "TimeoutStartSec=30" \
+        "ExecStart=$SEG_NFT -f $SEG_RULES" \
+        "ExecStop=-$SEG_NFT delete table inet $SEG_TABLE" \
+        "" \
+        "[Install]" \
+        "WantedBy=multi-user.target"
+}
+
+# The table is in the kernel and holds both rules for port $1 and this size.
+seg_loaded() {
+    SEG_LIST=$("$SEG_NFT" list table inet "$SEG_TABLE" 2>/dev/null) || return 1
+    printf '%s\n' "$SEG_LIST" | grep -q "seg-in-$1-$SEG_SIZE" || return 1
+    printf '%s\n' "$SEG_LIST" | grep -q "seg-out-$1-$SEG_SIZE" || return 1
+    return 0
+}
+
+# Take everything out. 0 when the table, the unit file and the rule file are
+# gone. While the table cannot be deleted the state file stays (or is written),
+# so that the next run comes back here. A unit path that is a symbolic link is
+# somebody's mask and is left as it is.
+seg_remove() {
+    if [ ! -L "$SEG_UNIT" ]; then
+        systemctl disable --now "$SEG_UNIT_NAME" >/dev/null 2>&1
+        systemctl stop "$SEG_UNIT_NAME" >/dev/null 2>&1
+        rm -f "$SEG_UNIT" "$SEG_WANTS"
+        systemctl daemon-reload >/dev/null 2>&1
+    fi
+    [ -L "$SEG_RULES" ] || rm -f "$SEG_RULES"
+    if seg_nft; then
+        "$SEG_NFT" delete table inet "$SEG_TABLE" >/dev/null 2>&1
+        if "$SEG_NFT" list table inet "$SEG_TABLE" >/dev/null 2>&1; then
+            [ -f "$SEG_STATE" ] || rollout_put "$SEG_STATE" "leftover"
+            return 1
+        fi
+    fi
+    rm -f "$SEG_STATE"
+    [ ! -f "$SEG_UNIT" ] && [ ! -f "$SEG_RULES" ]
+}
+
+# This node cannot carry the rules ($1 says why): say so, and count it once.
+seg_skip() {
+    log "segment-size: $1, skip"
+    if [ "$(cat "$SEG_SKIPPED" 2>/dev/null)" != "$SEG_TOKEN" ]; then
+        rollout_put "$SEG_SKIPPED" "$SEG_TOKEN" && seg_note segment-skipped
+    fi
+    return 0
+}
+
+apply_segment_size() {
+    for c in jq systemctl ss grep cmp mktemp tail timeout; do
+        command -v "$c" >/dev/null 2>&1 || { log "segment-size: $c missing, skip"; return 0; }
+    done
+    if [ -n "$SEG_FREEZE" ]; then
+        log "segment-size: frozen, nothing changes"
+        return 0
+    fi
+    SEG_PRESENT=0
+    if [ -f "$SEG_UNIT" ] || [ -f "$SEG_RULES" ] || [ -f "$SEG_STATE" ]; then
+        SEG_PRESENT=1
+    fi
+    rollout_wanted "$SEG_IPS" "$SEG_ALL_FROM" "$SEG_HALF_FROM"
+    SEG_WANT=$?
+    # The hold file counts before anything else, also when the address is unknown.
+    [ -f "$SEG_HOLD" ] && SEG_WANT=1
+    if [ "$SEG_WANT" -eq 2 ]; then
+        log "segment-size: this node's public address is unknown, nothing changes"
+        return 0
+    fi
+    if [ "$SEG_WANT" -ne 0 ]; then
+        [ "$SEG_PRESENT" -eq 1 ] || return 0
+        if seg_remove; then
+            log "segment-size: removed (node not listed, or hold file present)"
+            seg_note segment-removed
+        else
+            log "segment-size: could not be removed completely"
+            seg_note segment-attention
+        fi
+        return 0
+    fi
+    if [ "$(cat "$SEG_FAILED" 2>/dev/null)" = "$SEG_TOKEN" ]; then
+        # Whatever an earlier removal left behind is taken out now.
+        if [ "$SEG_PRESENT" -eq 1 ] && ! seg_remove; then
+            log "segment-size: failed its gate here before, and what is left of it cannot be removed"
+            seg_note segment-attention
+            return 0
+        fi
+        log "segment-size: failed its gate here before ($SEG_FAILED), skip"
+        return 0
+    fi
+    if ! seg_nft; then
+        seg_skip "no nft on this node"
+        return 0
+    fi
+    [ -f "$CONFIG" ] || { log "segment-size: no config, skip"; return 0; }
+    SEG_PORT=$(rollout_cfg '.inbounds[0].listen_port // 443')
+    case "$SEG_PORT" in
+        ''|*[!0-9]*) log "segment-size: cannot read the inbound port, skip"; return 0 ;;
+    esac
+    # A masked unit is a link to /dev/null; writing "through" it would change that device.
+    if [ -L "$SEG_UNIT" ] || [ -L "$SEG_RULES" ]; then
+        seg_skip "its unit or its rule file is a symbolic link on this node"
+        return 0
+    fi
+    SEG_TMP=$(mktemp -d 2>/dev/null) || { log "segment-size: no temp dir, skip"; return 0; }
+    seg_text "$SEG_PORT" > "$SEG_TMP/rules"
+    seg_unit_text > "$SEG_TMP/unit"
+    # Both files complete (a full disk leaves them empty or cut short).
+    if [ "$(tail -n 1 "$SEG_TMP/rules" 2>/dev/null)" != "}" ] || ! grep -q '^WantedBy=' "$SEG_TMP/unit" 2>/dev/null; then
+        rm -rf "$SEG_TMP"
+        log "segment-size: its files could not be prepared, skip"
+        return 0
+    fi
+    if cmp -s "$SEG_TMP/rules" "$SEG_RULES" 2>/dev/null && cmp -s "$SEG_TMP/unit" "$SEG_UNIT" 2>/dev/null \
+       && seg_loaded "$SEG_PORT" && [ "$(systemctl is-enabled "$SEG_UNIT_NAME" 2>/dev/null)" = enabled ]; then
+        rm -rf "$SEG_TMP"
+        log "segment-size: in place (port $SEG_PORT, at most $SEG_SIZE)"
+        return 0
+    fi
+    if ! timeout 30 "$SEG_NFT" -c -f "$SEG_TMP/rules" >/dev/null 2>&1; then
+        rm -rf "$SEG_TMP"
+        seg_skip "this node's nft does not accept the rules"
+        return 0
+    fi
+    # Without a place for its markers a change that fails would be tried every night.
+    if ! rollout_state_writable; then
+        rm -rf "$SEG_TMP"
+        log "segment-size: nothing can be kept in $(dirname "$SEG_STATE"), skip"
+        return 0
+    fi
+    if ! hotusers_healthy; then
+        rm -rf "$SEG_TMP"
+        log "segment-size: sing-box is not healthy before the change, skip"
+        return 0
+    fi
+    SEG_TLS=0
+    hotusers_tls_probe 2 && SEG_TLS=1
+    if ! { cp "$SEG_TMP/rules" "$SEG_RULES" && cp "$SEG_TMP/unit" "$SEG_UNIT" \
+           && cmp -s "$SEG_TMP/rules" "$SEG_RULES" && cmp -s "$SEG_TMP/unit" "$SEG_UNIT"; } 2>/dev/null; then
+        rm -rf "$SEG_TMP"
+        if seg_remove; then
+            log "segment-size: could not write its files; taken out, a later run tries again"
+        else
+            log "segment-size: could not write its files, and what is left of it cannot be removed"
+            seg_note segment-attention
+        fi
+        return 0
+    fi
+    rm -rf "$SEG_TMP"
+    chmod 0644 "$SEG_RULES" "$SEG_UNIT" 2>/dev/null
+    systemctl daemon-reload >/dev/null 2>&1
+    systemctl enable "$SEG_UNIT_NAME" >/dev/null 2>&1
+    # A unit that is active already stays as it is and the file is loaded
+    # directly, which replaces the table in one transaction (a restart would
+    # delete the table first and load it afterwards). Where that load does not
+    # succeed within its time, the restart is what remains.
+    SEG_DIRECT=0
+    if [ "$(systemctl is-active "$SEG_UNIT_NAME" 2>/dev/null)" = active ]; then
+        timeout 30 "$SEG_NFT" -f "$SEG_RULES" >/dev/null 2>&1 && SEG_DIRECT=1
+    fi
+    [ "$SEG_DIRECT" -eq 1 ] || systemctl restart "$SEG_UNIT_NAME" >/dev/null 2>&1
+    SEG_WHY=""
+    SEG_HARD=1
+    if ! seg_loaded "$SEG_PORT"; then
+        # Another copy of this script may be between two of its steps: look once more.
+        sleep 2
+        seg_loaded "$SEG_PORT" || SEG_WHY="the table is not there after loading it"
+    fi
+    if [ -z "$SEG_WHY" ]; then
+        if [ "$(systemctl is-enabled "$SEG_UNIT_NAME" 2>/dev/null)" != enabled ]; then
+            SEG_WHY="the unit could not be enabled"
+        elif ! hotusers_healthy; then
+            SEG_WHY="sing-box not active or its port not listening"
+            SEG_HARD=0
+        elif [ "$SEG_TLS" -eq 1 ] && ! hotusers_tls_probe 5; then
+            SEG_WHY="a TLS handshake returned a certificate before the change and does not now"
+            SEG_HARD=0
+        fi
+    fi
+    if [ -n "$SEG_WHY" ]; then
+        SEG_LEFT=0
+        seg_remove || SEG_LEFT=1
+        # The service failing is rarely the doing of two rules that touch one
+        # option of a handshake packet: such a node is only marked after three
+        # runs in a row (the count is kept next to the marker).
+        if [ "$SEG_HARD" -eq 0 ] && rollout_unjudged "$SEG_FAILED"; then
+            log "segment-size: gate failed ($SEG_WHY); removed again, a later run tries again"
+        else
+            if ! rollout_put "$SEG_FAILED" "$SEG_TOKEN"; then
+                { printf '%s\n' "set by the maintenance script: $SEG_FAILED could not be written" > "$SEG_HOLD"; } 2>/dev/null
+                log "segment-size: $SEG_FAILED cannot be written; hold file $SEG_HOLD created in its place (rm it to let this node try again)"
+                seg_note segment-attention
+            fi
+            log "segment-size: gate FAILED ($SEG_WHY), removed again and marked as failed here"
+        fi
+        if [ "$SEG_LEFT" -eq 1 ]; then
+            log "segment-size: what is left of it cannot be removed"
+            seg_note segment-attention
+        fi
+        seg_note segment-restored
+        return 0
+    fi
+    SEG_NEW=1
+    [ "$(cat "$SEG_STATE" 2>/dev/null)" = "$SEG_TOKEN:$SEG_PORT:$SEG_SIZE" ] && SEG_NEW=0
+    rollout_put "$SEG_STATE" "$SEG_TOKEN:$SEG_PORT:$SEG_SIZE"
+    rm -f "$SEG_SKIPPED" "$SEG_FAILED.unjudged" 2>/dev/null
+    log "segment-size: in place now (port $SEG_PORT, at most $SEG_SIZE)"
+    [ "$SEG_NEW" -eq 1 ] && seg_note segment-installed
+    return 0
+}
+apply_segment_size
 
 # ── 1. sing-box package update (unchanged behaviour) ──────────────────────────
 sudo -E apt-get -qq update
